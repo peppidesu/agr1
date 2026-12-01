@@ -118,6 +118,55 @@ impl Texture {
         Vec3::new(r, g, b)
     }
 
+    /// Bilinearly downsamples the texture in place so that neither side exceeds
+    /// `max_dim`, preserving the aspect ratio. Does nothing if it already fits.
+    pub fn downsample_to_max_dim(&mut self, max_dim: u32) {
+        if self.width <= max_dim && self.height <= max_dim {
+            return;
+        }
+
+        let scale = (max_dim as f32 / self.width.max(self.height) as f32).min(1.0);
+        let new_width = ((self.width as f32 * scale) as u32).max(1);
+        let new_height = ((self.height as f32 * scale) as u32).max(1);
+
+        eprintln!(
+            "⚠️ Downsampling environment map from {}x{} to {}x{}",
+            self.width, self.height, new_width, new_height
+        );
+
+        let bpp = BYTES_PER_PIXEL as usize;
+        let mut new_data = Vec::with_capacity(new_width as usize * new_height as usize * bpp);
+        for y in 0..new_height {
+            for x in 0..new_width {
+                let src_x = (x as f32 / new_width as f32) * self.width as f32;
+                let src_y = (y as f32 / new_height as f32) * self.height as f32;
+
+                let x0 = src_x.floor() as u32;
+                let y0 = src_y.floor() as u32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let y1 = (y0 + 1).min(self.height - 1);
+
+                let fx = src_x - x0 as f32;
+                let fy = src_y - y0 as f32;
+
+                let idx = |px: u32, py: u32, c: usize| (py * self.width + px) as usize * bpp + c;
+                for c in 0..bpp {
+                    let v00 = self.data[idx(x0, y0, c)] as f32;
+                    let v10 = self.data[idx(x1, y0, c)] as f32;
+                    let v01 = self.data[idx(x0, y1, c)] as f32;
+                    let v11 = self.data[idx(x1, y1, c)] as f32;
+                    let top = v00 * (1.0 - fx) + v10 * fx;
+                    let bottom = v01 * (1.0 - fx) + v11 * fx;
+                    new_data.push((top * (1.0 - fy) + bottom * fy).clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+
+        self.width = new_width;
+        self.height = new_height;
+        self.data = new_data;
+    }
+
     /// Loads a texture from EXR bytes (for WASM)
     pub fn from_exr_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         use exr::prelude::*;

@@ -6,9 +6,6 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::Zeroable;
 use rust_raytracer::camera::Camera;
 
-// Material constants
-const METALLIC_THRESHOLD: f32 = 0.5;
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,9 +15,13 @@ use web_time::Instant;
 
 // WASM support
 use rust_raytracer::gpu_scene::*;
-use rust_raytracer::material::Material;
 use rust_raytracer::mesh::Mesh;
-use rust_raytracer::sphere::Sphere;
+use rust_raytracer::raytracer_core::{
+    self, ComputeBindings, DefaultScene, GpuSceneData, METALLIC_THRESHOLD, NORMALS_SHADER,
+    OutputBuffers, RAYTRACER_SHADER, RenderSettings, SceneBuffers, create_compute_bind_group,
+    create_compute_bind_group_layout, create_compute_pipeline, create_environment_sampler,
+    create_environment_texture,
+};
 use rust_raytracer::vec3::Vec3;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -193,91 +194,10 @@ impl State {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_environment_rgb(path: &str) -> Result<(u32, u32, Vec<u8>)> {
-        use rust_raytracer::texture::Texture;
-
         eprintln!("🔍 Attempting to load environment map from: {}", path);
-        let mut texture = Texture::from_exr(path).map_err(|err| anyhow!(err.to_string()))?;
-        eprintln!(
-            "✅ Loaded environment map: {}x{}",
-            texture.width, texture.height
-        );
-
-        if texture.width > MAX_ENV_DIM || texture.height > MAX_ENV_DIM {
-            let scale = (MAX_ENV_DIM as f32 / texture.width.max(texture.height) as f32).min(1.0);
-            let new_width = (texture.width as f32 * scale) as u32;
-            let new_height = (texture.height as f32 * scale) as u32;
-
-            eprintln!(
-                "⚠️ Downsampling environment map from {}x{} to {}x{}",
-                texture.width, texture.height, new_width, new_height
-            );
-
-            let mut new_data = Vec::with_capacity((new_width * new_height * 3) as usize);
-            for y in 0..new_height {
-                for x in 0..new_width {
-                    let src_x = (x as f32 / new_width as f32) * texture.width as f32;
-                    let src_y = (y as f32 / new_height as f32) * texture.height as f32;
-
-                    let x0 = src_x.floor() as u32;
-                    let y0 = src_y.floor() as u32;
-                    let x1 = (x0 + 1).min(texture.width - 1);
-                    let y1 = (y0 + 1).min(texture.height - 1);
-
-                    let fx = src_x - x0 as f32;
-                    let fy = src_y - y0 as f32;
-
-                    let get_pixel = |px: u32, py: u32| -> (f32, f32, f32) {
-                        let idx = ((py * texture.width + px) * 3) as usize;
-                        (
-                            texture.data[idx] as f32,
-                            texture.data[idx + 1] as f32,
-                            texture.data[idx + 2] as f32,
-                        )
-                    };
-
-                    let p00 = get_pixel(x0, y0);
-                    let p10 = get_pixel(x1, y0);
-                    let p01 = get_pixel(x0, y1);
-                    let p11 = get_pixel(x1, y1);
-
-                    let interpolate = |v00: f32, v10: f32, v01: f32, v11: f32| -> u8 {
-                        let top = v00 * (1.0 - fx) + v10 * fx;
-                        let bottom = v01 * (1.0 - fx) + v11 * fx;
-                        let result = top * (1.0 - fy) + bottom * fy;
-                        result.clamp(0.0, 255.0) as u8
-                    };
-
-                    new_data.push(interpolate(p00.0, p10.0, p01.0, p11.0));
-                    new_data.push(interpolate(p00.1, p10.1, p01.1, p11.1));
-                    new_data.push(interpolate(p00.2, p10.2, p01.2, p11.2));
-                }
-            }
-
-            texture.width = new_width;
-            texture.height = new_height;
-            texture.data = new_data;
-        }
-
-        let expected_size = (texture.width * texture.height * 3) as usize;
-        if texture.data.len() != expected_size {
-            eprintln!(
-                "⚠️ WARNING: Texture data size mismatch! Expected {} bytes, got {} bytes",
-                expected_size,
-                texture.data.len()
-            );
-        }
-
-        eprintln!(
-            "📊 Final texture: {}x{}, {} bytes",
-            texture.width,
-            texture.height,
-            texture.data.len()
-        );
-
-        let width = texture.width;
-        let height = texture.height;
-        let data = texture.data;
-        Ok((width, height, data))
+        let (width, height, rgb) = raytracer_core::load_environment_rgb(path, Some(MAX_ENV_DIM))?;
+        eprintln!("✅ Loaded environment map: {}x{}", width, height);
+        Ok((width, height, rgb))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -337,62 +257,7 @@ impl State {
             texture.width, texture.height
         );
 
-        // Downsample if needed
-        if texture.width > MAX_ENV_DIM || texture.height > MAX_ENV_DIM {
-            let scale = (MAX_ENV_DIM as f32 / texture.width.max(texture.height) as f32).min(1.0);
-            let new_width = (texture.width as f32 * scale) as u32;
-            let new_height = (texture.height as f32 * scale) as u32;
-
-            eprintln!(
-                "⚠️ [WASM] Downsampling environment map from {}x{} to {}x{}",
-                texture.width, texture.height, new_width, new_height
-            );
-
-            let mut new_data = Vec::with_capacity((new_width * new_height * 3) as usize);
-            for y in 0..new_height {
-                for x in 0..new_width {
-                    let src_x = (x as f32 / new_width as f32) * texture.width as f32;
-                    let src_y = (y as f32 / new_height as f32) * texture.height as f32;
-
-                    let x0 = src_x.floor() as u32;
-                    let y0 = src_y.floor() as u32;
-                    let x1 = (x0 + 1).min(texture.width - 1);
-                    let y1 = (y0 + 1).min(texture.height - 1);
-
-                    let fx = src_x - x0 as f32;
-                    let fy = src_y - y0 as f32;
-
-                    let get_pixel = |px: u32, py: u32| -> (f32, f32, f32) {
-                        let idx = ((py * texture.width + px) * 3) as usize;
-                        (
-                            texture.data[idx] as f32,
-                            texture.data[idx + 1] as f32,
-                            texture.data[idx + 2] as f32,
-                        )
-                    };
-
-                    let p00 = get_pixel(x0, y0);
-                    let p10 = get_pixel(x1, y0);
-                    let p01 = get_pixel(x0, y1);
-                    let p11 = get_pixel(x1, y1);
-
-                    let interpolate = |v00: f32, v10: f32, v01: f32, v11: f32| -> u8 {
-                        let top = v00 * (1.0 - fx) + v10 * fx;
-                        let bottom = v01 * (1.0 - fx) + v11 * fx;
-                        let result = top * (1.0 - fy) + bottom * fy;
-                        result.clamp(0.0, 255.0) as u8
-                    };
-
-                    new_data.push(interpolate(p00.0, p10.0, p01.0, p11.0));
-                    new_data.push(interpolate(p00.1, p10.1, p01.1, p11.1));
-                    new_data.push(interpolate(p00.2, p10.2, p01.2, p11.2));
-                }
-            }
-
-            texture.width = new_width;
-            texture.height = new_height;
-            texture.data = new_data;
-        }
+        texture.downsample_to_max_dim(MAX_ENV_DIM);
 
         eprintln!(
             "📊 [WASM] Final texture: {}x{}, {} bytes",
@@ -404,124 +269,23 @@ impl State {
         Ok((texture.width, texture.height, texture.data))
     }
 
-    fn create_environment_texture(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgb_data: &[u8],
-    ) -> wgpu::Texture {
-        let mut rgba_data = Vec::with_capacity((width * height * 4) as usize);
-        for chunk in rgb_data.chunks(3) {
-            rgba_data.push(chunk[0]);
-            rgba_data.push(chunk[1]);
-            rgba_data.push(chunk[2]);
-            rgba_data.push(255);
-        }
-
-        eprintln!(
-            "📤 Uploading texture to GPU: {}x{}, {} bytes",
-            width,
-            height,
-            rgba_data.len()
-        );
-        eprintln!("   Sample pixels from RGBA data:");
-        for i in 0..5.min(rgba_data.len() / 4) {
-            let idx = i * 4;
-            eprintln!(
-                "     Pixel {}: R={}, G={}, B={}, A={}",
-                i,
-                rgba_data[idx],
-                rgba_data[idx + 1],
-                rgba_data[idx + 2],
-                rgba_data[idx + 3]
-            );
-        }
-
-        device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("environment-texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &rgba_data,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn create_raytracer_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buffer: &wgpu::Buffer,
-        triangle_buffer: &wgpu::Buffer,
-        sphere_buffer: &wgpu::Buffer,
-        output_buffer: &wgpu::Buffer,
-        bvh_buffer: &wgpu::Buffer,
-        environment_texture_view: &wgpu::TextureView,
-        environment_sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("raytracer-bind-group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: triangle_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sphere_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: output_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: bvh_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(environment_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(environment_sampler),
-                },
-            ],
-        })
-    }
-
     fn rebuild_raytracer_bind_group(&mut self) {
         let environment_texture_view = self
             .environment_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.bind_group = Self::create_raytracer_bind_group(
+        self.bind_group = create_compute_bind_group(
             &self.device,
             &self.bind_group_layout,
-            &self.uniform_buffer,
-            &self.triangle_buffer,
-            &self.sphere_buffer,
-            &self.output_buffer,
-            &self.bvh_buffer,
-            &environment_texture_view,
-            &self.environment_sampler,
+            &ComputeBindings {
+                uniform: &self.uniform_buffer,
+                triangles: &self.triangle_buffer,
+                spheres: &self.sphere_buffer,
+                image: &self.output_buffer,
+                bvh: &self.bvh_buffer,
+                environment_view: &environment_texture_view,
+                environment_sampler: &self.environment_sampler,
+            },
         );
     }
 
@@ -533,13 +297,8 @@ impl State {
     fn reload_environment_map(&mut self, path: &str) -> Result<()> {
         match Self::load_environment_rgb(path) {
             Ok((width, height, rgb)) => {
-                let texture = Self::create_environment_texture(
-                    &self.device,
-                    &self.queue,
-                    width,
-                    height,
-                    &rgb,
-                );
+                let texture =
+                    create_environment_texture(&self.device, &self.queue, width, height, &rgb);
                 self.environment_texture = texture;
                 self.environment_path = path.to_string();
                 self.rebuild_raytracer_bind_group();
@@ -568,31 +327,14 @@ impl State {
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        // Setup scene
-        let camera = Camera::new(
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(0.0, 1.0, 0.0),
-            60.0,
-            width as f64,
-            height as f64,
-        );
-
-        let bunny_material = Material::new(Vec3::new(1.0, 1.0, 1.0), 0.5);
-
+        // Setup scene. The scene itself is shared with the offline renderer; only the
+        // bunny loading differs per platform.
         #[cfg(not(target_arch = "wasm32"))]
-        let (original_bunny, bunny) = {
-            let original = Mesh::from_obj_file("data/bunny.obj", bunny_material)
-                .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
-            let mut mesh = original.clone();
-            mesh.rotate_y(180.0);
-            mesh.transform(10.0, Vec3::new(0.0, -1.0, 4.0));
-            eprintln!("Bunny positioned at Z=4.0, centered around Y=-1.0");
-            (original, mesh)
-        };
+        let original_bunny = Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
+            .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
 
         #[cfg(target_arch = "wasm32")]
-        let (original_bunny, bunny) = {
+        let original_bunny = {
             let bunny_obj = include_str!("../../data/bunny.obj");
             log::info!(
                 "🔍 WASM BUILD: Embedded OBJ data length: {} bytes",
@@ -604,10 +346,11 @@ impl State {
                 return Err(anyhow!("Embedded bunny.obj is empty"));
             }
 
-            let original = Mesh::from_obj_str(bunny_obj, bunny_material).map_err(|err| {
-                log::error!("❌ Failed to parse OBJ: {}", err);
-                anyhow!("failed to parse embedded bunny OBJ: {err}")
-            })?;
+            let original =
+                Mesh::from_obj_str(bunny_obj, DefaultScene::bunny_material()).map_err(|err| {
+                    log::error!("❌ Failed to parse OBJ: {}", err);
+                    anyhow!("failed to parse embedded bunny OBJ: {err}")
+                })?;
 
             log::info!(
                 "✅ Parsed mesh: {} vertices, {} faces",
@@ -619,121 +362,27 @@ impl State {
                 log::error!("❌ CRITICAL: Mesh has NO VERTICES after parsing!");
                 return Err(anyhow!("Mesh has no vertices"));
             }
-
-            let mut mesh = original.clone();
-            mesh.rotate_y(180.0);
-            mesh.transform(10.0, Vec3::new(0.0, -1.0, 4.0));
-            log::info!("✅ Transformed bunny mesh for web viewer");
-            log::info!(
-                "📍 Bunny bounds: min=({:.2}, {:.2}, {:.2}), max=({:.2}, {:.2}, {:.2})",
-                mesh.bounding_box.min.x,
-                mesh.bounding_box.min.y,
-                mesh.bounding_box.min.z,
-                mesh.bounding_box.max.x,
-                mesh.bounding_box.max.y,
-                mesh.bounding_box.max.z
-            );
-            (original, mesh)
+            original
         };
 
-        let sphere1 = Sphere::new(
-            Vec3::new(0.0, -1001.0, 0.0),
-            1000.0,
-            Material::new(Vec3::new(1.0, 1.0, 1.0), 0.25),
-        );
-
-        // Green metallic sphere - shiny like chrome
-        let sphere2 = Sphere::new(
-            Vec3::new(2.0, 0.0, 5.0),
-            1.0,
-            Material::new_metallic(Vec3::new(0.8, 1.0, 0.8), 0.1), // Light green, low roughness = very shiny
-        );
-        // Clear glass sphere (refractive) - matches the UI scene default
-        let sphere3 = Sphere::new(
-            Vec3::new(-1.6, 0.0, 5.0),
-            1.0,
-            Material::new_dielectric(Vec3::new(1.0, 1.0, 1.0), 0.0),
-        );
-        eprintln!("Green sphere at (2.0, 0.0, 5.0), Glass sphere at (-1.6, 0.0, 5.0)");
-        let spheres = [sphere1, sphere2, sphere3];
-
-        let (triangles, mut bvh_nodes) = mesh_to_gpu_data(&bunny);
-        let triangle_count = triangles.len() as u32;
+        let render_settings = RenderSettings {
+            samples_per_pixel: 1, // 1 sample for real-time interactivity
+            max_bounces: 2,       // Reduced bounces for speed
+        };
+        let scene = DefaultScene::new(width, height, original_bunny);
+        let scene_data = GpuSceneData::new(&scene, width, height, render_settings);
         log::info!(
             "GPU data: {} triangles, {} BVH nodes",
-            triangle_count,
-            bvh_nodes.len()
+            scene_data.uniform.resolution[2],
+            scene_data.uniform.accel_info[0]
         );
-        if bvh_nodes.is_empty() {
-            bvh_nodes.push(GpuBvhNode::zeroed());
-        }
-        let bvh_node_count = if triangle_count == 0 {
-            log::warn!("No triangles in mesh!");
-            0
-        } else {
-            bvh_nodes.len() as u32
-        };
-        let triangles_storage: Cow<[GpuTriangle]> = if triangles.is_empty() {
-            log::warn!("Using zeroed triangle storage");
-            Cow::Owned(vec![GpuTriangle::zeroed()])
-        } else {
-            Cow::Owned(triangles)
-        };
-        let bvh_storage: Cow<[GpuBvhNode]> = Cow::Owned(bvh_nodes);
-        log::info!(
-            "Scene uniform will have: triangle_count={}, bvh_node_count={}",
-            triangle_count,
-            bvh_node_count
-        );
-
-        let gpu_spheres: Vec<GpuSphere> = spheres.iter().map(sphere_to_gpu).collect();
-        let sphere_count = gpu_spheres.len() as u32;
-        let spheres_storage: Cow<[GpuSphere]> = if gpu_spheres.is_empty() {
-            Cow::Owned(vec![GpuSphere::zeroed()])
-        } else {
-            Cow::Owned(gpu_spheres)
-        };
-
-        let (lower_left_corner, horizontal, vertical) = camera_frame(&camera);
-
-        let directional_dir = Vec3::new(3.0, -3.0, 3.0).normalize();
-        let directional_strength = 0.8_f64;
-        let directional_color = Vec3::new(1.0, 1.0, 1.0);
-        let ambient_color = Vec3::new(0.1, 0.1, 0.1) * 0.2;
-        let samples_per_pixel = 1u32; // 1 sample for real-time interactivity
-        let max_bounces = 2u32; // Reduced bounces for speed
-
-        // Calculate padded width for buffer alignment
-        let bytes_per_pixel = 16u32;
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let padded_width = padded_bytes_per_row / bytes_per_pixel;
-
-        let mesh_material_type = if bunny.material.metallic as f32 > METALLIC_THRESHOLD {
-            1.0
-        } else {
-            0.0
-        };
-        let scene_uniform = SceneUniform {
-            resolution: [width, height, triangle_count, sphere_count],
-            camera_position: vec3_to_array(camera.position, 0.0),
-            lower_left_corner: vec3_to_array(lower_left_corner, 0.0),
-            horizontal: vec3_to_array(horizontal, 0.0),
-            vertical: vec3_to_array(vertical, 0.0),
-            light_direction: vec3_to_array(directional_dir, directional_strength as f32),
-            light_color: vec3_to_array(directional_color, 0.0),
-            ambient_color: vec3_to_array(ambient_color, 1.0), // w: environment_strength
-            mesh_color: vec3_to_array(bunny.material.color, 1.0),
-            mesh_material: [
-                bunny.material.roughness as f32,
-                bunny.material.metallic as f32,
-                mesh_material_type,
-                0.0,
-            ],
-            render_config: [samples_per_pixel, max_bounces, padded_width, 0],
-            accel_info: [bvh_node_count, 0, 0, 0],
-        };
+        let scene_uniform = scene_data.uniform;
+        let DefaultScene {
+            camera,
+            original_bunny,
+            bunny,
+            ..
+        } = scene;
 
         // Create WGPU instance
         let instance = wgpu::Instance::default();
@@ -801,43 +450,18 @@ impl State {
         surface.configure(&device, &config);
 
         // Create buffers
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene-uniform"),
-            contents: bytemuck::bytes_of(&scene_uniform),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let SceneBuffers {
+            uniform: uniform_buffer,
+            triangles: triangle_buffer,
+            bvh: bvh_buffer,
+            spheres: sphere_buffer,
+        } = SceneBuffers::new(&device, &scene_data);
 
-        let triangle_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("triangle-buffer"),
-            contents: bytemuck::cast_slice(triangles_storage.as_ref()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let bvh_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bvh-buffer"),
-            contents: bytemuck::cast_slice(bvh_storage.as_ref()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let sphere_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sphere-buffer"),
-            contents: bytemuck::cast_slice(spheres_storage.as_ref()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        // Calculate buffer size with row padding (256-byte alignment for copy operations)
-        let bytes_per_pixel = 16u32; // 4 f32s per pixel
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let output_buffer_size = (padded_bytes_per_row * height) as u64;
-
-        let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("output-buffer"),
-            size: output_buffer_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let OutputBuffers {
+            image: output_buffer,
+            image_size: output_buffer_size,
+            ..
+        } = OutputBuffers::new(&device, width, height);
 
         // Create accumulation buffer for temporal accumulation
         let accumulation_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -940,143 +564,43 @@ impl State {
         });
 
         let environment_texture =
-            Self::create_environment_texture(&device, &queue, env_width, env_height, &env_data);
+            create_environment_texture(&device, &queue, env_width, env_height, &env_data);
 
-        let environment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("environment-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let environment_sampler = create_environment_sampler(&device);
 
         // Create compute pipeline for raytracing
-        let compute_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raytracer-bind-layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let compute_bind_group_layout = create_compute_bind_group_layout(&device);
 
         let environment_texture_view =
             environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let bind_group = State::create_raytracer_bind_group(
+        let bind_group = create_compute_bind_group(
             &device,
             &compute_bind_group_layout,
-            &uniform_buffer,
-            &triangle_buffer,
-            &sphere_buffer,
-            &output_buffer,
-            &bvh_buffer,
-            &environment_texture_view,
-            &environment_sampler,
+            &ComputeBindings {
+                uniform: &uniform_buffer,
+                triangles: &triangle_buffer,
+                spheres: &sphere_buffer,
+                image: &output_buffer,
+                bvh: &bvh_buffer,
+                environment_view: &environment_texture_view,
+                environment_sampler: &environment_sampler,
+            },
         );
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raytracer-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "../shaders/raytracer.wgsl"
-            ))),
-        });
+        let compute_pipeline = create_compute_pipeline(
+            &device,
+            &compute_bind_group_layout,
+            "Compute Pipeline",
+            RAYTRACER_SHADER,
+        );
 
-        let shader_normals = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raytracer-normals-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "../shaders/raytracer_normals.wgsl"
-            ))),
-        });
-
-        let compute_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raytracer-pipeline-layout"),
-                bind_group_layouts: &[&compute_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Compute Pipeline"),
-            layout: Some(&compute_pipeline_layout),
-            module: &shader,
-            entry_point: "main",
-        });
-
-        let compute_pipeline_normals =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raytracer-normals-pipeline"),
-                layout: Some(&compute_pipeline_layout),
-                module: &shader_normals,
-                entry_point: "main",
-            });
+        let compute_pipeline_normals = create_compute_pipeline(
+            &device,
+            &compute_bind_group_layout,
+            "raytracer-normals-pipeline",
+            NORMALS_SHADER,
+        );
 
         // Create accumulation pipeline
         let accumulation_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1281,8 +805,8 @@ impl State {
             environment_maps: available_env_maps.clone(),
             selected_environment,
             environment_strength: 1.0,
-            samples_per_pixel,
-            max_bounces,
+            samples_per_pixel: render_settings.samples_per_pixel,
+            max_bounces: render_settings.max_bounces,
             mesh_color: [
                 bunny.material.color.x as f32,
                 bunny.material.color.y as f32,
@@ -1402,20 +926,10 @@ impl State {
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
 
-            // Recreate output buffer and texture with new size
-            // Note: Buffer size must account for row padding (256-byte alignment)
-            let bytes_per_pixel = 16u32; // 4 f32s per pixel
-            let unpadded_bytes_per_row = new_size.width * bytes_per_pixel;
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-            let buffer_size = (padded_bytes_per_row * new_size.height) as u64;
-
-            self.output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("output-buffer"),
-                size: buffer_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            // Recreate output buffers with the new size (rows are padded for copy alignment)
+            let output = OutputBuffers::new(&self.device, new_size.width, new_size.height);
+            let buffer_size = output.image_size;
+            self.output_buffer = output.image;
 
             self.accumulation_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("accumulation-buffer"),
@@ -1467,44 +981,7 @@ impl State {
                 .output_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
 
-            let environment_texture_view = self
-                .environment_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-
-            self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raytracer-bind-group"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.triangle_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.sphere_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.output_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.bvh_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&environment_texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Sampler(&self.environment_sampler),
-                    },
-                ],
-            });
+            self.rebuild_raytracer_bind_group();
 
             self.display_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("display-bind-group"),
@@ -1556,8 +1033,7 @@ impl State {
             self.scene_uniform.horizontal = vec3_to_array(horizontal, 0.0);
             self.scene_uniform.vertical = vec3_to_array(vertical, 0.0);
             // Update padded width for buffer alignment
-            let padded_width_pixels = padded_bytes_per_row / bytes_per_pixel;
-            self.scene_uniform.render_config[2] = padded_width_pixels;
+            self.scene_uniform.render_config[2] = output.padded_width;
             self.queue.write_buffer(
                 &self.uniform_buffer,
                 0,
@@ -1784,10 +1260,7 @@ impl State {
     }
 
     fn padded_bytes_per_row(&self) -> u32 {
-        let bytes_per_pixel = 16u32; // 4 f32 values written per pixel
-        let unpadded = self.size.width.saturating_mul(bytes_per_pixel);
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        unpadded.div_ceil(align) * align
+        raytracer_core::padded_bytes_per_row(self.size.width)
     }
 
     fn reset_accumulation_history(&mut self) {

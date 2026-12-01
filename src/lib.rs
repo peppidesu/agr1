@@ -13,3 +13,5 @@ pub mod vec3;
 
 // GPU-specific utilities
 pub mod gpu_scene;
+// GPU setup shared by the offline and live renderers
+pub mod raytracer_core;
