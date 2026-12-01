@@ -179,34 +179,20 @@ impl GpuSceneData {
     }
 }
 
-/// The scene's GPU buffers (everything except the per-frame output).
-pub struct SceneBuffers {
-    pub uniform: wgpu::Buffer,
-    pub triangles: wgpu::Buffer,
-    pub bvh: wgpu::Buffer,
-    pub spheres: wgpu::Buffer,
-}
-
-impl SceneBuffers {
-    pub fn new(device: &wgpu::Device, data: &GpuSceneData) -> Self {
-        let storage = |label: &str, contents: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        SceneBuffers {
-            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scene-uniform"),
-                contents: bytemuck::bytes_of(&data.uniform),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
-            triangles: storage("triangle-buffer", bytemuck::cast_slice(&data.triangles)),
-            bvh: storage("bvh-buffer", bytemuck::cast_slice(&data.bvh_nodes)),
-            spheres: storage("sphere-buffer", bytemuck::cast_slice(&data.spheres)),
-        }
-    }
+/// A STORAGE buffer holding `items`. WGSL cannot bind zero-sized buffers, so an empty
+/// slice becomes one zeroed element (the counts in the uniform stay accurate).
+fn storage_buffer<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    items: &[T],
+) -> wgpu::Buffer {
+    let zero = [T::zeroed()];
+    let items = if items.is_empty() { &zero[..] } else { items };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(items),
+        usage: wgpu::BufferUsages::STORAGE,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -223,25 +209,24 @@ pub fn padded_bytes_per_row(width: u32) -> u32 {
         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
-/// Row stride in pixels. The image buffer is indexed with this
-/// (`y * padded_width + x`), matching `render_config.z` in the shader.
+/// Row stride in pixels of the image buffer (`y * padded_width + x`), matching
+/// `render_config.z` in the shader.
 pub fn padded_width(width: u32) -> u32 {
     padded_bytes_per_row(width) / IMAGE_BYTES_PER_PIXEL
 }
 
 /// The buffer the compute shader writes.
-pub struct OutputBuffers {
+struct OutputBuffers {
     /// `vec4<f32>` radiance per pixel.
-    pub image: wgpu::Buffer,
-    pub padded_width: u32,
-    pub image_size: u64,
+    image: wgpu::Buffer,
+    padded_width: u32,
+    image_size: u64,
 }
 
 impl OutputBuffers {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let padded_width = padded_width(width);
         let image_size = padded_width as u64 * height as u64 * IMAGE_BYTES_PER_PIXEL as u64;
-
         OutputBuffers {
             // STORAGE for the shader, COPY_SRC so it can be copied out for readback.
             image: device.create_buffer(&wgpu::BufferDescriptor {
@@ -274,7 +259,7 @@ pub fn load_environment_rgb(path: &str, max_dim: Option<u32>) -> Result<(u32, u3
 }
 
 /// Uploads tonemapped 8-bit RGB data as an `Rgba8Unorm` texture.
-pub fn create_environment_texture(
+fn create_environment_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     width: u32,
@@ -308,7 +293,7 @@ pub fn create_environment_texture(
 }
 
 /// Sampler for the equirectangular environment map (wraps horizontally, clamps vertically).
-pub fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("environment-sampler"),
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -325,8 +310,54 @@ pub fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 // Compute bind group and pipeline
 // ---------------------------------------------------------------------------
 
+/// Raises the size-related limits in `limits` to what the adapter supports (`adapter`, from
+/// `Adapter::limits`), leaving everything else as it was.
+///
+/// `Limits::downlevel_defaults()` caps textures at 2048 pixels and storage buffer bindings
+/// at 128 MiB. A window larger than that (any maximized window on a big or high-DPI
+/// display) then fails to configure its surface, and full-screen image buffers can
+/// outgrow the binding limit.
+pub fn with_adapter_size_limits(limits: wgpu::Limits, adapter: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_texture_dimension_2d: limits
+            .max_texture_dimension_2d
+            .max(adapter.max_texture_dimension_2d),
+        max_storage_buffer_binding_size: limits
+            .max_storage_buffer_binding_size
+            .max(adapter.max_storage_buffer_binding_size),
+        max_buffer_size: limits.max_buffer_size.max(adapter.max_buffer_size),
+        ..limits
+    }
+}
+
+/// Creates the device and queue both renderers use, with the limits the raytracer needs
+/// (see [`with_adapter_size_limits`]).
+pub async fn request_device(
+    adapter: &wgpu::Adapter,
+    label: &str,
+) -> Result<(wgpu::Device, wgpu::Queue)> {
+    // On the web, ask for everything the adapter offers; elsewhere start from the portable
+    // downlevel limits and raise only what we need.
+    #[cfg(target_arch = "wasm32")]
+    let required_limits = adapter.limits();
+    #[cfg(not(target_arch = "wasm32"))]
+    let required_limits =
+        with_adapter_size_limits(wgpu::Limits::downlevel_defaults(), &adapter.limits());
+    adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some(label),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+            },
+            None,
+        )
+        .await
+        .map_err(|err| anyhow!("failed to create device: {err}"))
+}
+
 /// Everything bound to the raytracing compute shader (`@group(0)`).
-pub struct ComputeBindings<'a> {
+struct ComputeBindings<'a> {
     pub uniform: &'a wgpu::Buffer,
     pub triangles: &'a wgpu::Buffer,
     pub spheres: &'a wgpu::Buffer,
@@ -338,7 +369,7 @@ pub struct ComputeBindings<'a> {
 
 /// The single definition of the compute shader's binding layout. Keep in sync
 /// with the `@group(0) @binding(n)` declarations in `raytracer.wgsl`.
-pub fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let buffer = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -380,7 +411,7 @@ pub fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGrou
     })
 }
 
-pub fn create_compute_bind_group(
+fn create_compute_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     bindings: &ComputeBindings,
@@ -411,7 +442,7 @@ pub fn create_compute_bind_group(
 
 /// Creates a compute pipeline from WGSL `source` (an `fn main` entry point) using the
 /// layout from [`create_compute_bind_group_layout`].
-pub fn create_compute_pipeline(
+fn create_compute_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     label: &str,
@@ -432,4 +463,310 @@ pub fn create_compute_pipeline(
         module: &module,
         entry_point: "main",
     })
+}
+
+// ---------------------------------------------------------------------------
+// Raytracer: everything the compute shader needs, behind one type
+// ---------------------------------------------------------------------------
+
+/// Which compute shader [`Raytracer::encode_render`] runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    /// The path tracer.
+    PathTrace,
+    /// Surface normals, a cheap preview.
+    Normals,
+}
+
+/// The path tracer on the GPU: scene, output and environment buffers, the bind group and
+/// the pipelines. Both binaries drive it through this type and never touch a buffer or the
+/// bind group layout directly; a new shader binding is added here and in the shader only.
+///
+/// Buffers that are replaced (resize, new geometry, new environment map) rebuild the bind
+/// group internally.
+pub struct Raytracer {
+    uniform: wgpu::Buffer,
+    triangles: wgpu::Buffer,
+    bvh: wgpu::Buffer,
+    spheres: wgpu::Buffer,
+    output: OutputBuffers,
+    environment_texture: wgpu::Texture,
+    environment_sampler: wgpu::Sampler,
+    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::ComputePipeline,
+    normals_pipeline: wgpu::ComputePipeline,
+    width: u32,
+    height: u32,
+}
+
+impl Raytracer {
+    /// `environment` is tonemapped 8-bit RGB: `(width, height, rgb)`.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &GpuSceneData,
+        width: u32,
+        height: u32,
+        environment: (u32, u32, &[u8]),
+    ) -> Self {
+        let bind_group_layout = create_compute_bind_group_layout(device);
+        let pipeline = create_compute_pipeline(
+            device,
+            &bind_group_layout,
+            "raytracer-pipeline",
+            RAYTRACER_SHADER,
+        );
+        let normals_pipeline = create_compute_pipeline(
+            device,
+            &bind_group_layout,
+            "raytracer-normals-pipeline",
+            NORMALS_SHADER,
+        );
+
+        let output = OutputBuffers::new(device, width, height);
+        let (env_width, env_height, env_rgb) = environment;
+        let environment_texture =
+            create_environment_texture(device, queue, env_width, env_height, env_rgb);
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene-uniform"),
+            contents: bytemuck::bytes_of(&scene.uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let triangles = storage_buffer(device, "triangle-buffer", &scene.triangles);
+        let bvh = storage_buffer(device, "bvh-buffer", &scene.bvh_nodes);
+        let spheres = storage_buffer(device, "sphere-buffer", &scene.spheres);
+        let environment_sampler = create_environment_sampler(device);
+        let bind_group = Self::create_bind_group(
+            device,
+            &bind_group_layout,
+            &uniform,
+            &triangles,
+            &spheres,
+            &bvh,
+            &output,
+            &environment_texture,
+            &environment_sampler,
+        );
+
+        Raytracer {
+            uniform,
+            triangles,
+            bvh,
+            spheres,
+            output,
+            environment_texture,
+            environment_sampler,
+            bind_group_layout,
+            bind_group,
+            pipeline,
+            normals_pipeline,
+            width,
+            height,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        triangles: &wgpu::Buffer,
+        spheres: &wgpu::Buffer,
+        bvh: &wgpu::Buffer,
+        output: &OutputBuffers,
+        environment_texture: &wgpu::Texture,
+        environment_sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let environment_view =
+            environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        create_compute_bind_group(
+            device,
+            layout,
+            &ComputeBindings {
+                uniform,
+                triangles,
+                spheres,
+                image: &output.image,
+                bvh,
+                environment_view: &environment_view,
+                environment_sampler,
+            },
+        )
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform,
+            &self.triangles,
+            &self.spheres,
+            &self.bvh,
+            &self.output,
+            &self.environment_texture,
+            &self.environment_sampler,
+        );
+    }
+
+    /// Uploads the scene uniform (camera, counts, settings, frame seed).
+    pub fn write_uniform(&self, queue: &wgpu::Queue, uniform: &SceneUniform) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniform));
+    }
+
+    /// Replaces the mesh triangles and their BVH. Update the counts in the uniform too.
+    pub fn set_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        triangles: &[GpuTriangle],
+        bvh_nodes: &[GpuBvhNode],
+    ) {
+        self.triangles = storage_buffer(device, "triangle-buffer", triangles);
+        self.bvh = storage_buffer(device, "bvh-buffer", bvh_nodes);
+        self.rebuild_bind_group(device);
+    }
+
+    /// Replaces the spheres. Update the count in the uniform too.
+    pub fn set_spheres(&mut self, device: &wgpu::Device, spheres: &[GpuSphere]) {
+        self.spheres = storage_buffer(device, "sphere-buffer", spheres);
+        self.rebuild_bind_group(device);
+    }
+
+    /// Replaces the environment map (tonemapped 8-bit RGB).
+    pub fn set_environment(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+    ) {
+        self.environment_texture = create_environment_texture(device, queue, width, height, rgb);
+        self.rebuild_bind_group(device);
+    }
+
+    /// Recreates the output buffers for a new image size. The old contents are gone; update the resolution and `padded_width` in the uniform.
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.output = OutputBuffers::new(device, width, height);
+        self.width = width;
+        self.height = height;
+        self.rebuild_bind_group(device);
+    }
+
+    /// Records the render dispatch for the whole image.
+    pub fn encode_render(&self, encoder: &mut wgpu::CommandEncoder, mode: RenderMode) {
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("raytracer-pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(match mode {
+            RenderMode::PathTrace => &self.pipeline,
+            RenderMode::Normals => &self.normals_pipeline,
+        });
+        cpass.set_bind_group(0, &self.bind_group, &[]);
+        cpass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+    }
+
+    /// `vec4<f32>` linear radiance per pixel, rows `padded_width()` pixels apart.
+    pub fn image(&self) -> &wgpu::Buffer {
+        &self.output.image
+    }
+
+    pub fn image_size(&self) -> u64 {
+        self.output.image_size
+    }
+
+    /// Row stride of the image, in pixels.
+    pub fn padded_width(&self) -> u32 {
+        self.output.padded_width
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading buffers back
+// ---------------------------------------------------------------------------
+
+/// A MAP_READ staging buffer: copy a GPU buffer into it in a command encoder, submit, then
+/// [`Self::read`]. (STORAGE buffers cannot be mapped directly, hence the extra copy.)
+pub struct Readback {
+    buffer: wgpu::Buffer,
+    size: u64,
+}
+
+impl Readback {
+    pub fn new(device: &wgpu::Device, label: &str, size: u64) -> Self {
+        Readback {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            size,
+        }
+    }
+
+    /// Records a copy of all of `source` (which needs COPY_SRC) into this buffer.
+    pub fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
+        encoder.copy_buffer_to_buffer(source, 0, &self.buffer, 0, self.size);
+    }
+
+    /// Blocks until the copy has run and returns the contents as `T`s.
+    pub fn read<T: bytemuck::Pod>(&self, device: &wgpu::Device) -> Result<Vec<T>> {
+        let slice = self.buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).ok();
+        });
+        device.poll(wgpu::Maintain::Wait);
+        receiver
+            .recv()
+            .map_err(|err| anyhow!("map callback never ran: {err}"))?
+            .map_err(|err| anyhow!("failed to map readback buffer: {err}"))?;
+        let items = bytemuck::pod_collect_to_vec::<u8, T>(&slice.get_mapped_range());
+        self.buffer.unmap();
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_size_limits_raise_downlevel_caps() {
+        let downlevel = wgpu::Limits::downlevel_defaults();
+        // The cap that made a 2557x1541 window panic when configuring its surface.
+        assert_eq!(downlevel.max_texture_dimension_2d, 2048);
+
+        let adapter = wgpu::Limits {
+            max_texture_dimension_2d: 16384,
+            max_storage_buffer_binding_size: 1 << 30,
+            max_buffer_size: 1 << 32,
+            ..wgpu::Limits::default()
+        };
+        let limits = with_adapter_size_limits(downlevel.clone(), &adapter);
+        assert_eq!(limits.max_texture_dimension_2d, 16384);
+        assert_eq!(limits.max_storage_buffer_binding_size, 1 << 30);
+        assert_eq!(limits.max_buffer_size, 1 << 32);
+        // Everything not about sizes is left alone.
+        assert_eq!(
+            limits.max_bind_groups, downlevel.max_bind_groups,
+            "unrelated limits must not change"
+        );
+    }
+
+    #[test]
+    fn adapter_size_limits_never_lower() {
+        // An adapter reporting less than the requested limits cannot lower them
+        // (device creation then fails, which is the right outcome).
+        let downlevel = wgpu::Limits::downlevel_defaults();
+        let tiny = wgpu::Limits {
+            max_texture_dimension_2d: 1024,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        let limits = with_adapter_size_limits(downlevel.clone(), &tiny);
+        assert_eq!(limits.max_texture_dimension_2d, 2048);
+    }
 }

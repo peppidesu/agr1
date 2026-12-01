@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use bytemuck::Zeroable;
 use rust_raytracer::camera::Camera;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,15 +16,11 @@ use web_time::Instant;
 use rust_raytracer::gpu_scene::*;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
-    self, ComputeBindings, DefaultScene, GpuSceneData, METALLIC_THRESHOLD, NORMALS_SHADER,
-    OutputBuffers, RAYTRACER_SHADER, RenderSettings, SceneBuffers, create_compute_bind_group,
-    create_compute_bind_group_layout, create_compute_pipeline, create_environment_sampler,
-    create_environment_texture,
+    self, DefaultScene, GpuSceneData, METALLIC_THRESHOLD, Raytracer, RenderMode, RenderSettings,
 };
 use rust_raytracer::vec3::Vec3;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
-use wgpu::util::DeviceExt;
 use winit::event::TouchPhase;
 use winit::{event::*, event_loop::EventLoop, window::WindowBuilder};
 
@@ -93,12 +88,7 @@ struct State {
     window: Arc<winit::window::Window>,
 
     // Raytracing resources
-    uniform_buffer: wgpu::Buffer,
-    output_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    bind_group_layout: wgpu::BindGroupLayout,
-    compute_pipeline: wgpu::ComputePipeline,
-    compute_pipeline_normals: wgpu::ComputePipeline,
+    raytracer: Raytracer,
 
     // Accumulation resources
     accumulation_pipeline: wgpu::ComputePipeline,
@@ -112,9 +102,7 @@ struct State {
     output_texture: wgpu::Texture,
     sampler: wgpu::Sampler,
 
-    // Environment map resources
-    environment_texture: wgpu::Texture,
-    environment_sampler: wgpu::Sampler,
+    // Environment map
     environment_path: String,
     pending_environment_change: Option<String>,
 
@@ -122,10 +110,7 @@ struct State {
     camera: Camera,
     scene_uniform: SceneUniform,
 
-    // Dynamic scene buffers
-    triangle_buffer: wgpu::Buffer,
-    bvh_buffer: wgpu::Buffer,
-    sphere_buffer: wgpu::Buffer,
+    // Scene meshes
     #[allow(dead_code)]
     bunny_mesh: Mesh,
     original_mesh: Mesh,
@@ -269,26 +254,6 @@ impl State {
         Ok((texture.width, texture.height, texture.data))
     }
 
-    fn rebuild_raytracer_bind_group(&mut self) {
-        let environment_texture_view = self
-            .environment_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        self.bind_group = create_compute_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &ComputeBindings {
-                uniform: &self.uniform_buffer,
-                triangles: &self.triangle_buffer,
-                spheres: &self.sphere_buffer,
-                image: &self.output_buffer,
-                bvh: &self.bvh_buffer,
-                environment_view: &environment_texture_view,
-                environment_sampler: &self.environment_sampler,
-            },
-        );
-    }
-
     fn request_environment_change(&mut self, path: String) {
         self.pending_environment_change = Some(path);
     }
@@ -297,11 +262,9 @@ impl State {
     fn reload_environment_map(&mut self, path: &str) -> Result<()> {
         match Self::load_environment_rgb(path) {
             Ok((width, height, rgb)) => {
-                let texture =
-                    create_environment_texture(&self.device, &self.queue, width, height, &rgb);
-                self.environment_texture = texture;
+                self.raytracer
+                    .set_environment(&self.device, &self.queue, width, height, &rgb);
                 self.environment_path = path.to_string();
-                self.rebuild_raytracer_bind_group();
                 self.reset_accumulation_history();
                 self.camera_moved = true;
                 eprintln!("✅ Environment map updated to {}", path);
@@ -402,32 +365,8 @@ impl State {
             .await
             .context("failed to find GPU adapter")?;
 
-        #[cfg(target_arch = "wasm32")]
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("gpu-raytracer-device"),
-                    required_features: wgpu::Features::empty(),
-                    // Use the adapter-provided limits to avoid exceeding WebGL capabilities
-                    required_limits: adapter.limits(),
-                },
-                None,
-            )
-            .await
-            .context("failed to create device")?;
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("gpu-raytracer-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                },
-                None,
-            )
-            .await
-            .context("failed to create device")?;
+        let (device, queue) =
+            raytracer_core::request_device(&adapter, "gpu-raytracer-device").await?;
 
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps
@@ -448,30 +387,6 @@ impl State {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-
-        // Create buffers
-        let SceneBuffers {
-            uniform: uniform_buffer,
-            triangles: triangle_buffer,
-            bvh: bvh_buffer,
-            spheres: sphere_buffer,
-        } = SceneBuffers::new(&device, &scene_data);
-
-        let OutputBuffers {
-            image: output_buffer,
-            image_size: output_buffer_size,
-            ..
-        } = OutputBuffers::new(&device, width, height);
-
-        // Create accumulation buffer for temporal accumulation
-        let accumulation_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("accumulation-buffer"),
-            size: output_buffer_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
         // Create texture for display
         let output_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -563,44 +478,24 @@ impl State {
             (4u32, 4u32, data)
         });
 
-        let environment_texture =
-            create_environment_texture(&device, &queue, env_width, env_height, &env_data);
-
-        let environment_sampler = create_environment_sampler(&device);
-
-        // Create compute pipeline for raytracing
-        let compute_bind_group_layout = create_compute_bind_group_layout(&device);
-
-        let environment_texture_view =
-            environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = create_compute_bind_group(
+        let raytracer = Raytracer::new(
             &device,
-            &compute_bind_group_layout,
-            &ComputeBindings {
-                uniform: &uniform_buffer,
-                triangles: &triangle_buffer,
-                spheres: &sphere_buffer,
-                image: &output_buffer,
-                bvh: &bvh_buffer,
-                environment_view: &environment_texture_view,
-                environment_sampler: &environment_sampler,
-            },
+            &queue,
+            &scene_data,
+            width,
+            height,
+            (env_width, env_height, &env_data),
         );
 
-        let compute_pipeline = create_compute_pipeline(
-            &device,
-            &compute_bind_group_layout,
-            "Compute Pipeline",
-            RAYTRACER_SHADER,
-        );
-
-        let compute_pipeline_normals = create_compute_pipeline(
-            &device,
-            &compute_bind_group_layout,
-            "raytracer-normals-pipeline",
-            NORMALS_SHADER,
-        );
+        // Create accumulation buffer for temporal accumulation
+        let accumulation_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("accumulation-buffer"),
+            size: raytracer.image_size(),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // Create accumulation pipeline
         let accumulation_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -660,7 +555,7 @@ impl State {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: output_buffer.as_entire_binding(),
+                    resource: raytracer.image().as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -864,17 +759,9 @@ impl State {
             config,
             size,
             window,
-            uniform_buffer,
-            output_buffer,
-            bind_group,
-            bind_group_layout: compute_bind_group_layout,
-            triangle_buffer,
-            bvh_buffer,
-            sphere_buffer,
+            raytracer,
             bunny_mesh: bunny,
             original_mesh: original_bunny,
-            compute_pipeline,
-            compute_pipeline_normals,
             accumulation_pipeline,
             accumulation_bind_group,
             accumulation_uniform_buffer,
@@ -883,8 +770,6 @@ impl State {
             display_bind_group_layout,
             output_texture,
             sampler,
-            environment_texture,
-            environment_sampler,
             environment_path: active_environment.clone(),
             pending_environment_change: None,
             camera_position: camera.position,
@@ -927,9 +812,9 @@ impl State {
             self.surface.configure(&self.device, &self.config);
 
             // Recreate output buffers with the new size (rows are padded for copy alignment)
-            let output = OutputBuffers::new(&self.device, new_size.width, new_size.height);
-            let buffer_size = output.image_size;
-            self.output_buffer = output.image;
+            self.raytracer
+                .resize(&self.device, new_size.width, new_size.height);
+            let buffer_size = self.raytracer.image_size();
 
             self.accumulation_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("accumulation-buffer"),
@@ -981,8 +866,6 @@ impl State {
                 .output_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
 
-            self.rebuild_raytracer_bind_group();
-
             self.display_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("display-bind-group"),
                 layout: &self.display_bind_group_layout,
@@ -1006,7 +889,7 @@ impl State {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.output_buffer.as_entire_binding(),
+                            resource: self.raytracer.image().as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1033,12 +916,9 @@ impl State {
             self.scene_uniform.horizontal = vec3_to_array(horizontal, 0.0);
             self.scene_uniform.vertical = vec3_to_array(vertical, 0.0);
             // Update padded width for buffer alignment
-            self.scene_uniform.render_config[2] = output.padded_width;
-            self.queue.write_buffer(
-                &self.uniform_buffer,
-                0,
-                bytemuck::bytes_of(&self.scene_uniform),
-            );
+            self.scene_uniform.render_config[2] = self.raytracer.padded_width();
+            self.raytracer
+                .write_uniform(&self.queue, &self.scene_uniform);
         }
     }
 
@@ -1069,11 +949,8 @@ impl State {
         self.scene_uniform.vertical = vec3_to_array(vertical, 0.0);
 
         // Upload to GPU
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.scene_uniform),
-        );
+        self.raytracer
+            .write_uniform(&self.queue, &self.scene_uniform);
     }
 
     fn position_changed(pos1: &[f32; 3], pos2: &[f32; 3]) -> bool {
@@ -1169,22 +1046,8 @@ impl State {
 
             // Rebuild triangle and BVH buffers
             let (triangles, bvh_nodes) = mesh_to_gpu_data(&mesh);
-
-            self.triangle_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("triangle-buffer"),
-                        contents: bytemuck::cast_slice(&triangles),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
-
-            self.bvh_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("bvh-buffer"),
-                    contents: bytemuck::cast_slice(&bvh_nodes),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+            self.raytracer
+                .set_mesh(&self.device, &triangles, &bvh_nodes);
 
             // Update triangle and BVH counts
             self.scene_uniform.resolution[2] = triangles.len() as u32; // triangle count
@@ -1229,30 +1092,11 @@ impl State {
 
         self.scene_uniform.resolution[3] = spheres.len() as u32;
 
-        // Recreate sphere buffer
-        let spheres_data: Cow<[GpuSphere]> = if spheres.is_empty() {
-            Cow::Owned(vec![GpuSphere::zeroed()])
-        } else {
-            Cow::Owned(spheres)
-        };
-
-        self.sphere_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sphere-buffer"),
-                contents: bytemuck::cast_slice(spheres_data.as_ref()),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        // Recreate bind group (needed because sphere buffer always changes)
-        self.rebuild_raytracer_bind_group();
+        self.raytracer.set_spheres(&self.device, &spheres);
 
         // Upload uniform buffer
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.scene_uniform),
-        );
+        self.raytracer
+            .write_uniform(&self.queue, &self.scene_uniform);
 
         // Reset accumulation when scene changes
         self.accumulated_frames = 0;
@@ -1844,33 +1688,18 @@ impl State {
 
         // Update frame seed for temporal variation in random sampling
         self.scene_uniform.render_config[3] = self.accumulated_frames;
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&self.scene_uniform),
-        );
+        self.raytracer
+            .write_uniform(&self.queue, &self.scene_uniform);
 
         // Run compute shader (choose pipeline based on mode)
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("raytracer-pass"),
-                timestamp_writes: None,
-            });
-
-            // Select pipeline based on render mode
-            let pipeline = if self.use_raytracing {
-                &self.compute_pipeline
+        self.raytracer.encode_render(
+            &mut encoder,
+            if self.use_raytracing {
+                RenderMode::PathTrace
             } else {
-                &self.compute_pipeline_normals
-            };
-
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            let workgroup_size = [8u32, 8u32];
-            let dispatch_x = (self.size.width + workgroup_size[0] - 1).div_ceil(workgroup_size[0]);
-            let dispatch_y = (self.size.height + workgroup_size[1] - 1).div_ceil(workgroup_size[1]);
-            cpass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
-        }
+                RenderMode::Normals
+            },
+        );
 
         // Temporal accumulation logic
         let bytes_per_pixel = 16u32; // 4 f32s per pixel
