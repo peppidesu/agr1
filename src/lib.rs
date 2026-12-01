@@ -15,3 +15,5 @@ pub mod vec3;
 pub mod gpu_scene;
 // GPU setup shared by the offline and live renderers
 pub mod raytracer_core;
+// Heatmap of the per-pixel path tracing metrics, shared by both renderers
+pub mod heatmap;

@@ -1,4 +1,7 @@
 use anyhow::{Context, Result, anyhow};
+use clap::{Parser, ValueEnum};
+use rust_raytracer::gpu_scene::PixelMetrics;
+use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
     DefaultScene, GpuSceneData, Raytracer, Readback, RenderMode, RenderSettings,
@@ -8,11 +11,69 @@ use rust_raytracer::raytracer_core::{
 // Same default environment map as the live raytracer
 const ENV_MAP_PATH: &str = "data/rogland_sunset_4k.exr";
 
-fn main() -> Result<()> {
-    pollster::block_on(run())
+/// Offline GPU path tracer. Writes the rendered image to stdout as a PPM
+/// (redirect it to a file); statistics are printed to stderr.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Cli {
+    /// Write a heatmap of a per-pixel statistic to stdout instead of the rendered image
+    #[arg(long, value_enum, value_name = "METRIC")]
+    heatmap: Option<HeatmapMetric>,
 }
 
-async fn run() -> Result<()> {
+/// The metric's command-line name, e.g. `traversal-steps`.
+fn metric_name(metric: HeatmapMetric) -> String {
+    metric
+        .to_possible_value()
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_default()
+}
+
+fn main() -> Result<()> {
+    pollster::block_on(run(Cli::parse()))
+}
+
+/// Image-wide totals aggregated from the per-pixel `PixelMetrics` read back from the GPU.
+#[derive(Debug, Default)]
+struct Metrics {
+    /// Total BVH traversal steps over all pixels.
+    traversal_steps: usize,
+    /// Highest per-pixel traversal step count.
+    max_traversal_steps_per_pixel: u32,
+    /// Total ray-primitive intersection checks over all pixels.
+    isect_checks: usize,
+    /// Highest per-pixel intersection check count.
+    max_isect_checks_per_pixel: u32,
+    /// Total ray traversals (trace_ray calls) over all pixels.
+    ray_traversals: usize,
+}
+
+impl Metrics {
+    fn from_pixels(pixels: &[PixelMetrics]) -> Self {
+        let mut totals = Metrics::default();
+        for p in pixels {
+            totals.traversal_steps += p.traversal_steps as usize;
+            totals.max_traversal_steps_per_pixel =
+                totals.max_traversal_steps_per_pixel.max(p.traversal_steps);
+            totals.isect_checks += p.isect_checks as usize;
+            totals.max_isect_checks_per_pixel =
+                totals.max_isect_checks_per_pixel.max(p.isect_checks);
+            totals.ray_traversals += p.ray_traversals as usize;
+        }
+        totals
+    }
+
+    /// Average intersection checks per ray traversal (ratio of the image-wide totals).
+    fn avg_isect_checks_per_traversal(&self) -> f64 {
+        if self.ray_traversals == 0 {
+            0.0
+        } else {
+            self.isect_checks as f64 / self.ray_traversals as f64
+        }
+    }
+}
+
+async fn run(options: Cli) -> Result<()> {
     let width: u32 = 800;
     let height: u32 = 600;
 
@@ -54,19 +115,62 @@ async fn run() -> Result<()> {
     );
     let padded_width = raytracer.padded_width();
 
-    // The output is a STORAGE buffer and cannot be mapped for reading; copy it into a
-    // staging buffer.
-    let readback = Readback::new(&device, "image-readback", raytracer.image_size());
+    // The outputs are STORAGE buffers and cannot be mapped for reading, so each is copied
+    // into a staging buffer. With --heatmap the shared GPU pass colours the metrics into an
+    // image with the same layout as the render; its colour scale is copied out to report it.
+    let image_readback = Readback::new(&device, "image-readback", raytracer.image_size());
+    let metrics_readback = Readback::new(&device, "metrics-readback", raytracer.metrics_size());
+    let max_readback = Readback::new(&device, "heatmap-max-readback", 4);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("raytracer-encoder"),
     });
     raytracer.encode_render(&mut encoder, RenderMode::PathTrace);
-    readback.copy_from(&mut encoder, raytracer.image());
+    match options.heatmap {
+        Some(metric) => {
+            raytracer.encode_heatmap(&queue, &mut encoder, metric, 0);
+            max_readback.copy_from(&mut encoder, raytracer.heatmap_max());
+            image_readback.copy_from(&mut encoder, raytracer.heatmap_image());
+        }
+        None => image_readback.copy_from(&mut encoder, raytracer.image()),
+    }
+    metrics_readback.copy_from(&mut encoder, raytracer.metrics());
     queue.submit(Some(encoder.finish()));
 
+    if let Some(metric) = options.heatmap {
+        let max: Vec<f32> = max_readback.read(&device)?;
+        eprintln!(
+            "heatmap '{}': 0 (dark) to {:.2} (bright)",
+            metric_name(metric),
+            max[0]
+        );
+    }
+
+    let per_pixel_metrics: Vec<PixelMetrics> = metrics_readback.read(&device)?;
+    let metrics = Metrics::from_pixels(&per_pixel_metrics);
+    let pixel_count = (width as f64) * (height as f64);
+    eprintln!(
+        "traversal steps: {} total, {} max per pixel ({:.1} avg)",
+        metrics.traversal_steps,
+        metrics.max_traversal_steps_per_pixel,
+        metrics.traversal_steps as f64 / pixel_count
+    );
+    eprintln!(
+        "intersection checks: {} total, {} max per pixel ({:.1} avg)",
+        metrics.isect_checks,
+        metrics.max_isect_checks_per_pixel,
+        metrics.isect_checks as f64 / pixel_count
+    );
+    eprintln!(
+        "ray traversals: {} total, {:.2} intersection checks per traversal on average",
+        metrics.ray_traversals,
+        metrics.avg_isect_checks_per_traversal()
+    );
+
+    // The image readback holds either the render or (with --heatmap) the heatmap image;
+    // both are linear colour that gets gamma-corrected here.
     {
-        let pixels: Vec<f32> = readback.read(&device)?;
+        let pixels: Vec<f32> = image_readback.read(&device)?;
 
         println!("P3");
         println!("{} {}", width, height);
@@ -91,6 +195,7 @@ async fn run() -> Result<()> {
             }
         }
     }
+
 
     Ok(())
 }

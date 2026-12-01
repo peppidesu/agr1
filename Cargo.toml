@@ -23,6 +23,7 @@ version = "0.3"
 features = ["wasm_js"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap = { version = "4", features = ["derive"] }
 pollster = "0.3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -14,6 +14,7 @@ use web_time::Instant;
 
 // WASM support
 use rust_raytracer::gpu_scene::*;
+use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
     self, DefaultScene, GpuSceneData, METALLIC_THRESHOLD, Raytracer, RenderMode, RenderSettings,
@@ -49,6 +50,10 @@ struct UIState {
     // Render settings
     samples_per_pixel: u32,
     max_bounces: u32,
+
+    // Show a heatmap of a per-pixel path tracing statistic instead of the image
+    // (raytracing mode only)
+    heatmap: Option<HeatmapMetric>,
 
     // Mesh properties
     mesh_color: [f32; 3],
@@ -126,6 +131,10 @@ struct State {
 
     // Render mode
     use_raytracing: bool, // true = raytracing, false = normals view
+
+    // Heatmap of the per-pixel metrics (shown instead of the accumulated image)
+    heat_frames: u32, // frames averaged into the heatmap; 0 = start over
+    last_heat_metric: Option<HeatmapMetric>,
 
     // Temporal accumulation
     accumulation_buffer: wgpu::Buffer,
@@ -702,6 +711,7 @@ impl State {
             environment_strength: 1.0,
             samples_per_pixel: render_settings.samples_per_pixel,
             max_bounces: render_settings.max_bounces,
+            heatmap: None,
             mesh_color: [
                 bunny.material.color.x as f32,
                 bunny.material.color.y as f32,
@@ -760,6 +770,8 @@ impl State {
             size,
             window,
             raytracer,
+            heat_frames: 0,
+            last_heat_metric: None,
             bunny_mesh: bunny,
             original_mesh: original_bunny,
             accumulation_pipeline,
@@ -815,6 +827,7 @@ impl State {
             self.raytracer
                 .resize(&self.device, new_size.width, new_size.height);
             let buffer_size = self.raytracer.image_size();
+            self.heat_frames = 0;
 
             self.accumulation_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("accumulation-buffer"),
@@ -1108,6 +1121,7 @@ impl State {
     }
 
     fn reset_accumulation_history(&mut self) {
+        self.heat_frames = 0;
         let padded_bytes_per_row = self.padded_bytes_per_row();
         if padded_bytes_per_row == 0 || self.size.height == 0 {
             self.accumulated_frames = 0;
@@ -1272,6 +1286,28 @@ impl State {
                                         needs_update = true;
                                     }
                                 });
+                                ui.horizontal(|ui| {
+                                    ui.label("Heatmap:");
+                                    egui::ComboBox::from_id_source("heatmap_metric")
+                                        .selected_text(ui_state.heatmap.map_or("Off", HeatmapMetric::label))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut ui_state.heatmap, None, "Off");
+                                            for metric in HeatmapMetric::ALL {
+                                                ui.selectable_value(
+                                                    &mut ui_state.heatmap,
+                                                    Some(metric),
+                                                    metric.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                                if ui_state.heatmap.is_some() {
+                                    ui.label(if use_raytracing {
+                                        "Dark = 0, bright = maximum (auto-scaled)."
+                                    } else {
+                                        "Switch to raytracing mode to see the heatmap."
+                                    });
+                                }
                             });
 
                             ui.add_space(10.0);
@@ -1741,11 +1777,33 @@ impl State {
 
         self.accumulated_frames += 1;
 
+        // Heatmap of the path tracing metrics, shown instead of the accumulated image. Only in
+        // raytracing mode: the normals shader writes no metrics.
+        let heatmap_metric = if self.use_raytracing {
+            self.ui_state.heatmap
+        } else {
+            None
+        };
+        if heatmap_metric != self.last_heat_metric {
+            self.last_heat_metric = heatmap_metric;
+            self.heat_frames = 0; // a different statistic: start the running mean over
+        }
+        if let Some(metric) = heatmap_metric {
+            self.raytracer
+                .encode_heatmap(&self.queue, &mut encoder, metric, self.heat_frames);
+            self.heat_frames += 1;
+        }
+        let display_buffer = if heatmap_metric.is_some() {
+            self.raytracer.heatmap_image()
+        } else {
+            &self.accumulation_buffer
+        };
+
         // Copy accumulated buffer to texture for display
         // Note: bytes_per_row must be a multiple of 256 (COPY_BYTES_PER_ROW_ALIGNMENT)
         encoder.copy_buffer_to_texture(
             wgpu::ImageCopyBuffer {
-                buffer: &self.accumulation_buffer,
+                buffer: display_buffer,
                 layout: wgpu::ImageDataLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
@@ -1853,7 +1911,7 @@ pub fn start() {
     // Spawn the async runtime
     wasm_bindgen_futures::spawn_local(async {
         log::info!("Async runtime started");
-        match run().await {
+        match run(None).await {
             Ok(_) => log::info!("Application exited normally"),
             Err(e) => {
                 log::error!("Application failed: {:?}", e);

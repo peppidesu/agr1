@@ -11,8 +11,9 @@ use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
+use crate::heatmap::{HeatmapMetric, HeatmapPass};
 use crate::gpu_scene::{
-    GpuBvhNode, GpuSphere, GpuTriangle, SceneUniform, camera_frame, mesh_to_gpu_data,
+    GpuBvhNode, GpuSphere, GpuTriangle, PixelMetrics, SceneUniform, camera_frame, mesh_to_gpu_data,
     sphere_to_gpu, vec3_to_array,
 };
 use crate::material::Material;
@@ -25,7 +26,10 @@ use crate::vec3::Vec3;
 pub const METALLIC_THRESHOLD: f32 = 0.5;
 
 /// Source of the path tracing compute shader.
-pub const RAYTRACER_SHADER: &str = include_str!("shaders/raytracer.wgsl");
+pub const RAYTRACER_SHADER: &str = concat!(
+    include_str!("shaders/pixel_metrics.wgsl"),
+    include_str!("shaders/raytracer.wgsl")
+);
 /// Source of the normals-visualisation compute shader (same bind group layout).
 pub const NORMALS_SHADER: &str = include_str!("shaders/raytracer_normals.wgsl");
 
@@ -209,34 +213,48 @@ pub fn padded_bytes_per_row(width: u32) -> u32 {
         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
-/// Row stride in pixels of the image buffer (`y * padded_width + x`), matching
-/// `render_config.z` in the shader.
+/// Row stride in pixels. Both the image and metrics buffers are indexed with this
+/// (`y * padded_width + x`), matching `render_config.z` in the shader.
 pub fn padded_width(width: u32) -> u32 {
     padded_bytes_per_row(width) / IMAGE_BYTES_PER_PIXEL
 }
 
-/// The buffer the compute shader writes.
+/// The buffers the compute shader writes.
 struct OutputBuffers {
     /// `vec4<f32>` radiance per pixel.
     image: wgpu::Buffer,
-    padded_width: u32,
-    image_size: u64,
+    /// One [`PixelMetrics`] per pixel.
+    pub metrics: wgpu::Buffer,
+    pub padded_width: u32,
+    pub image_size: u64,
+    pub metrics_size: u64,
 }
 
 impl OutputBuffers {
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let padded_width = padded_width(width);
-        let image_size = padded_width as u64 * height as u64 * IMAGE_BYTES_PER_PIXEL as u64;
+        let pixels = padded_width as u64 * height as u64;
+        let image_size = pixels * IMAGE_BYTES_PER_PIXEL as u64;
+        let metrics_size = pixels * std::mem::size_of::<PixelMetrics>() as u64;
+
+        // STORAGE for the shader, COPY_SRC so they can be copied out for readback.
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         OutputBuffers {
-            // STORAGE for the shader, COPY_SRC so it can be copied out for readback.
             image: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("output-buffer"),
                 size: image_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage,
+                mapped_at_creation: false,
+            }),
+            metrics: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("metrics-buffer"),
+                size: metrics_size,
+                usage,
                 mapped_at_creation: false,
             }),
             padded_width,
             image_size,
+            metrics_size,
         }
     }
 }
@@ -310,6 +328,22 @@ fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 // Compute bind group and pipeline
 // ---------------------------------------------------------------------------
 
+/// Read-write and read-only storage buffers the compute shader binds: triangles, spheres,
+/// image, BVH and metrics. `Limits::downlevel_defaults()` only allows 4 per stage, so
+/// devices created with it need [`with_required_limits`].
+pub const COMPUTE_STORAGE_BUFFERS: u32 = 5;
+
+/// Raises `limits` to what the compute bind group layout needs. Device creation still
+/// fails on adapters that cannot provide it.
+pub fn with_required_limits(limits: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_storage_buffers_per_shader_stage: limits
+            .max_storage_buffers_per_shader_stage
+            .max(COMPUTE_STORAGE_BUFFERS),
+        ..limits
+    }
+}
+
 /// Raises the size-related limits in `limits` to what the adapter supports (`adapter`, from
 /// `Adapter::limits`), leaving everything else as it was.
 ///
@@ -331,7 +365,7 @@ pub fn with_adapter_size_limits(limits: wgpu::Limits, adapter: &wgpu::Limits) ->
 }
 
 /// Creates the device and queue both renderers use, with the limits the raytracer needs
-/// (see [`with_adapter_size_limits`]).
+/// (see [`with_required_limits`] and [`with_adapter_size_limits`]).
 pub async fn request_device(
     adapter: &wgpu::Adapter,
     label: &str,
@@ -341,8 +375,10 @@ pub async fn request_device(
     #[cfg(target_arch = "wasm32")]
     let required_limits = adapter.limits();
     #[cfg(not(target_arch = "wasm32"))]
-    let required_limits =
-        with_adapter_size_limits(wgpu::Limits::downlevel_defaults(), &adapter.limits());
+    let required_limits = with_required_limits(with_adapter_size_limits(
+        wgpu::Limits::downlevel_defaults(),
+        &adapter.limits(),
+    ));
     adapter
         .request_device(
             &wgpu::DeviceDescriptor {
@@ -365,6 +401,7 @@ struct ComputeBindings<'a> {
     pub bvh: &'a wgpu::Buffer,
     pub environment_view: &'a wgpu::TextureView,
     pub environment_sampler: &'a wgpu::Sampler,
+    pub metrics: &'a wgpu::Buffer,
 }
 
 /// The single definition of the compute shader's binding layout. Keep in sync
@@ -407,6 +444,7 @@ fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            buffer(7, read_write), // per-pixel metrics
         ],
     })
 }
@@ -436,6 +474,7 @@ fn create_compute_bind_group(
                 6,
                 wgpu::BindingResource::Sampler(bindings.environment_sampler),
             ),
+            entry(7, bindings.metrics.as_entire_binding()),
         ],
     })
 }
@@ -472,9 +511,9 @@ fn create_compute_pipeline(
 /// Which compute shader [`Raytracer::encode_render`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderMode {
-    /// The path tracer.
+    /// The path tracer (also writes the per-pixel metrics).
     PathTrace,
-    /// Surface normals, a cheap preview.
+    /// Surface normals, a cheap preview (writes no metrics).
     Normals,
 }
 
@@ -490,6 +529,7 @@ pub struct Raytracer {
     bvh: wgpu::Buffer,
     spheres: wgpu::Buffer,
     output: OutputBuffers,
+    heatmap: HeatmapPass,
     environment_texture: wgpu::Texture,
     environment_sampler: wgpu::Sampler,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -525,6 +565,7 @@ impl Raytracer {
         );
 
         let output = OutputBuffers::new(device, width, height);
+        let heatmap = HeatmapPass::new(device, &output.metrics, width, height);
         let (env_width, env_height, env_rgb) = environment;
         let environment_texture =
             create_environment_texture(device, queue, env_width, env_height, env_rgb);
@@ -556,6 +597,7 @@ impl Raytracer {
             bvh,
             spheres,
             output,
+            heatmap,
             environment_texture,
             environment_sampler,
             bind_group_layout,
@@ -592,6 +634,7 @@ impl Raytracer {
                 bvh,
                 environment_view: &environment_view,
                 environment_sampler,
+                metrics: &output.metrics,
             },
         )
     }
@@ -646,9 +689,12 @@ impl Raytracer {
         self.rebuild_bind_group(device);
     }
 
-    /// Recreates the output buffers for a new image size. The old contents are gone; update the resolution and `padded_width` in the uniform.
+    /// Recreates the output buffers for a new image size. The old contents and the heatmap
+    /// history are gone; update the resolution and `padded_width` in the uniform.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.output = OutputBuffers::new(device, width, height);
+        self.heatmap
+            .resize(device, &self.output.metrics, width, height);
         self.width = width;
         self.height = height;
         self.rebuild_bind_group(device);
@@ -668,16 +714,48 @@ impl Raytracer {
         cpass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
     }
 
+    /// Records the heatmap passes (after [`Self::encode_render`] of the same encoder). `frames`
+    /// is how many frames were already averaged for `metric`; 0 starts over.
+    pub fn encode_heatmap(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        metric: HeatmapMetric,
+        frames: u32,
+    ) {
+        self.heatmap
+            .encode(queue, encoder, metric, frames, self.width, self.height);
+    }
+
     /// `vec4<f32>` linear radiance per pixel, rows `padded_width()` pixels apart.
     pub fn image(&self) -> &wgpu::Buffer {
         &self.output.image
+    }
+
+    /// One [`PixelMetrics`] per pixel, same row stride as the image.
+    pub fn metrics(&self) -> &wgpu::Buffer {
+        &self.output.metrics
+    }
+
+    /// The heatmap image, laid out like [`Self::image`].
+    pub fn heatmap_image(&self) -> &wgpu::Buffer {
+        self.heatmap.image()
+    }
+
+    /// The heatmap's colour scale (one `f32`), valid after [`Self::encode_heatmap`] ran.
+    pub fn heatmap_max(&self) -> &wgpu::Buffer {
+        self.heatmap.max_value()
     }
 
     pub fn image_size(&self) -> u64 {
         self.output.image_size
     }
 
-    /// Row stride of the image, in pixels.
+    pub fn metrics_size(&self) -> u64 {
+        self.output.metrics_size
+    }
+
+    /// Row stride of the image and metrics, in pixels.
     pub fn padded_width(&self) -> u32 {
         self.output.padded_width
     }
@@ -768,5 +846,23 @@ mod tests {
         };
         let limits = with_adapter_size_limits(downlevel.clone(), &tiny);
         assert_eq!(limits.max_texture_dimension_2d, 2048);
+    }
+
+    #[test]
+    fn storage_buffer_requirement_is_raised_but_not_lowered() {
+        let low = wgpu::Limits::downlevel_defaults();
+        assert_eq!(low.max_storage_buffers_per_shader_stage, 4);
+        assert_eq!(
+            with_required_limits(low).max_storage_buffers_per_shader_stage,
+            COMPUTE_STORAGE_BUFFERS
+        );
+        let high = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 16,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            with_required_limits(high).max_storage_buffers_per_shader_stage,
+            16
+        );
     }
 }

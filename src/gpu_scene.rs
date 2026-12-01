@@ -46,6 +46,22 @@ pub struct SceneUniform {
     pub accel_info: [u32; 4],    // bvh_node_count, reserved
 }
 
+/// Per-pixel metrics written by `raytracer.wgsl` (binding 7), one entry per pixel
+/// in the same padded row layout as the image buffer. Must match the WGSL
+/// `PixelMetrics` struct field-for-field. All counters are summed over every
+/// sample and bounce of the pixel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct PixelMetrics {
+    /// BVH traversal steps: nodes popped from the traversal stack and tested.
+    pub traversal_steps: u32,
+    /// Ray-primitive intersection checks (triangles + spheres).
+    pub isect_checks: u32,
+    /// Ray traversals: one per `trace_ray` call (primary and bounce rays). The
+    /// denominator for per-ray averages such as `isect_checks / ray_traversals`.
+    pub ray_traversals: u32,
+}
+
 pub fn vec3_to_array(vec: Vec3, w: f32) -> [f32; 4] {
     [vec.x as f32, vec.y as f32, vec.z as f32, w]
 }
