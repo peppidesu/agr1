@@ -1,22 +1,79 @@
-use std::sync::mpsc;
-
 use anyhow::{Context, Result, anyhow};
+use clap::{Parser, ValueEnum};
+use rust_raytracer::gpu_scene::PixelMetrics;
+use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
-    ComputeBindings, DefaultScene, GpuSceneData, OutputBuffers, RAYTRACER_SHADER, RenderSettings,
-    SceneBuffers, create_compute_bind_group, create_compute_bind_group_layout,
-    create_compute_pipeline, create_environment_sampler, create_environment_texture,
-    load_environment_rgb,
+    DefaultScene, GpuSceneData, Raytracer, Readback, RenderMode, RenderSettings,
+    load_environment_rgb, request_device,
 };
 
 // Same default environment map as the live raytracer
 const ENV_MAP_PATH: &str = "data/rogland_sunset_4k.exr";
 
-fn main() -> Result<()> {
-    pollster::block_on(run())
+/// Offline GPU path tracer. Writes the rendered image to stdout as a PPM
+/// (redirect it to a file); statistics are printed to stderr.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Cli {
+    /// Write a heatmap of a per-pixel statistic to stdout instead of the rendered image
+    #[arg(long, value_enum, value_name = "METRIC")]
+    heatmap: Option<HeatmapMetric>,
 }
 
-async fn run() -> Result<()> {
+/// The metric's command-line name, e.g. `traversal-steps`.
+fn metric_name(metric: HeatmapMetric) -> String {
+    metric
+        .to_possible_value()
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_default()
+}
+
+fn main() -> Result<()> {
+    pollster::block_on(run(Cli::parse()))
+}
+
+/// Image-wide totals aggregated from the per-pixel `PixelMetrics` read back from the GPU.
+#[derive(Debug, Default)]
+struct Metrics {
+    /// Total BVH traversal steps over all pixels.
+    traversal_steps: usize,
+    /// Highest per-pixel traversal step count.
+    max_traversal_steps_per_pixel: u32,
+    /// Total ray-primitive intersection checks over all pixels.
+    isect_checks: usize,
+    /// Highest per-pixel intersection check count.
+    max_isect_checks_per_pixel: u32,
+    /// Total ray traversals (trace_ray calls) over all pixels.
+    ray_traversals: usize,
+}
+
+impl Metrics {
+    fn from_pixels(pixels: &[PixelMetrics]) -> Self {
+        let mut totals = Metrics::default();
+        for p in pixels {
+            totals.traversal_steps += p.traversal_steps as usize;
+            totals.max_traversal_steps_per_pixel =
+                totals.max_traversal_steps_per_pixel.max(p.traversal_steps);
+            totals.isect_checks += p.isect_checks as usize;
+            totals.max_isect_checks_per_pixel =
+                totals.max_isect_checks_per_pixel.max(p.isect_checks);
+            totals.ray_traversals += p.ray_traversals as usize;
+        }
+        totals
+    }
+
+    /// Average intersection checks per ray traversal (ratio of the image-wide totals).
+    fn avg_isect_checks_per_traversal(&self) -> f64 {
+        if self.ray_traversals == 0 {
+            0.0
+        } else {
+            self.isect_checks as f64 / self.ray_traversals as f64
+        }
+    }
+}
+
+async fn run(options: Cli) -> Result<()> {
     let width: u32 = 800;
     let height: u32 = 600;
 
@@ -44,94 +101,76 @@ async fn run() -> Result<()> {
         .await
         .context("failed to find GPU adapter")?;
 
-    let (device, queue) = adapter
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("gpu-raytracer-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-            },
-            None,
-        )
-        .await
-        .context("failed to create device")?;
-
-    let scene_buffers = SceneBuffers::new(&device, &scene_data);
-    let output = OutputBuffers::new(&device, width, height);
-    let padded_width = output.padded_width;
-
-    // The output buffer is STORAGE and so cannot be mapped for reading; copy it into a
-    // MAP_READ staging buffer. No COPY_DST on the output: the shader overwrites every pixel.
-    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging-buffer"),
-        size: output.image_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let (device, queue) = request_device(&adapter, "gpu-raytracer-device").await?;
 
     // Full-resolution environment map (the live renderer downsamples for speed).
     let (env_width, env_height, env_rgb) = load_environment_rgb(ENV_MAP_PATH, None)?;
-    let environment_texture =
-        create_environment_texture(&device, &queue, env_width, env_height, &env_rgb);
-    let environment_view = environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let environment_sampler = create_environment_sampler(&device);
+    let raytracer = Raytracer::new(
+        &device,
+        &queue,
+        &scene_data,
+        width,
+        height,
+        (env_width, env_height, &env_rgb),
+    );
+    let padded_width = raytracer.padded_width();
 
-    let bind_group_layout = create_compute_bind_group_layout(&device);
-    let bind_group = create_compute_bind_group(
-        &device,
-        &bind_group_layout,
-        &ComputeBindings {
-            uniform: &scene_buffers.uniform,
-            triangles: &scene_buffers.triangles,
-            spheres: &scene_buffers.spheres,
-            image: &output.image,
-            bvh: &scene_buffers.bvh,
-            environment_view: &environment_view,
-            environment_sampler: &environment_sampler,
-        },
-    );
-    let pipeline = create_compute_pipeline(
-        &device,
-        &bind_group_layout,
-        "raytracer-pipeline",
-        RAYTRACER_SHADER,
-    );
+    // The outputs are STORAGE buffers and cannot be mapped for reading, so each is copied
+    // into a staging buffer. With --heatmap the shared GPU pass colours the metrics into an
+    // image with the same layout as the render; its colour scale is copied out to report it.
+    let image_readback = Readback::new(&device, "image-readback", raytracer.image_size());
+    let metrics_readback = Readback::new(&device, "metrics-readback", raytracer.metrics_size());
+    let max_readback = Readback::new(&device, "heatmap-max-readback", 4);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("raytracer-encoder"),
     });
-
-    {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("raytracer-pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&pipeline);
-        cpass.set_bind_group(0, &bind_group, &[]);
-        let workgroup_size = [8u32, 8u32];
-        let dispatch_x = (width + workgroup_size[0] - 1).div_ceil(workgroup_size[0]);
-        let dispatch_y = (height + workgroup_size[1] - 1).div_ceil(workgroup_size[1]);
-        cpass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
+    raytracer.encode_render(&mut encoder, RenderMode::PathTrace);
+    match options.heatmap {
+        Some(metric) => {
+            raytracer.encode_heatmap(&queue, &mut encoder, metric, 0);
+            max_readback.copy_from(&mut encoder, raytracer.heatmap_max());
+            image_readback.copy_from(&mut encoder, raytracer.heatmap_image());
+        }
+        None => image_readback.copy_from(&mut encoder, raytracer.image()),
     }
-
-    encoder.copy_buffer_to_buffer(&output.image, 0, &staging_buffer, 0, output.image_size);
-
+    metrics_readback.copy_from(&mut encoder, raytracer.metrics());
     queue.submit(Some(encoder.finish()));
 
-    let buffer_slice = staging_buffer.slice(..);
-    let (sender, receiver) = mpsc::channel();
-    buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-        sender.send(result).ok();
-    });
-    device.poll(wgpu::Maintain::Wait);
-    receiver
-        .recv()
-        .context("failed to receive staging buffer map result")?
-        .context("failed to map staging buffer")?;
+    if let Some(metric) = options.heatmap {
+        let max: Vec<f32> = max_readback.read(&device)?;
+        eprintln!(
+            "heatmap '{}': 0 (dark) to {:.2} (bright)",
+            metric_name(metric),
+            max[0]
+        );
+    }
 
+    let per_pixel_metrics: Vec<PixelMetrics> = metrics_readback.read(&device)?;
+    let metrics = Metrics::from_pixels(&per_pixel_metrics);
+    let pixel_count = (width as f64) * (height as f64);
+    eprintln!(
+        "traversal steps: {} total, {} max per pixel ({:.1} avg)",
+        metrics.traversal_steps,
+        metrics.max_traversal_steps_per_pixel,
+        metrics.traversal_steps as f64 / pixel_count
+    );
+    eprintln!(
+        "intersection checks: {} total, {} max per pixel ({:.1} avg)",
+        metrics.isect_checks,
+        metrics.max_isect_checks_per_pixel,
+        metrics.isect_checks as f64 / pixel_count
+    );
+    eprintln!(
+        "ray traversals: {} total, {:.2} intersection checks per traversal on average",
+        metrics.ray_traversals,
+        metrics.avg_isect_checks_per_traversal()
+    );
+
+    // The image readback holds either the render or (with --heatmap) the heatmap image;
+    // both are linear colour that gets gamma-corrected here.
     {
-        let data = buffer_slice.get_mapped_range();
-        let pixels: &[f32] = bytemuck::cast_slice(&data);
+        let pixels: Vec<f32> = image_readback.read(&device)?;
 
         println!("P3");
         println!("{} {}", width, height);
@@ -157,7 +196,6 @@ async fn run() -> Result<()> {
         }
     }
 
-    staging_buffer.unmap();
 
     Ok(())
 }

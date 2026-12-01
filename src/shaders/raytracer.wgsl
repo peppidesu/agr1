@@ -70,6 +70,16 @@ var environment_map: texture_2d<f32>;
 @group(0) @binding(6)
 var environment_sampler: sampler;
 
+// Per-pixel metrics (`PixelMetrics` is declared in pixel_metrics.wgsl, which is
+// prepended to this shader), with the same padded indexing as `image`.
+// Each invocation writes only its own slot, so no atomics are needed.
+@group(0) @binding(7)
+var<storage, read_write> metrics: array<PixelMetrics>;
+
+// Per-invocation accumulator (private = not shared between invocations).
+// Zero-initialised by default.
+var<private> pixel_metrics: PixelMetrics;
+
 const BVH_STACK_SIZE: u32 = 64u;
 const LARGE_DISTANCE: f32 = 1e30;
 
@@ -242,6 +252,7 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, tri: Triangle) -> HitInfo {
+    pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
     var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
 
     let v0 = tri.v0.xyz;
@@ -290,6 +301,7 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, tri: Triangle) -> HitIn
 }
 
 fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, sph: Sphere) -> HitInfo {
+    pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
     var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
 
     let center = sph.center_radius.xyz;
@@ -381,6 +393,7 @@ fn traverse_triangles(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
         if (node_index >= node_count) {
             continue;
         }
+        pixel_metrics.traversal_steps = pixel_metrics.traversal_steps + 1u;
         let node = bvh_nodes[node_index];
         let entry = aabb_entry_distance(origin, inv_dir, node.bounds_min.xyz, node.bounds_max.xyz);
         if (entry >= closest_hit.dist) {
@@ -441,6 +454,7 @@ fn traverse_triangles(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
 }
 
 fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
+    pixel_metrics.ray_traversals = pixel_metrics.ray_traversals + 1u;
     var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
 
     let triangle_hit = traverse_triangles(origin, dir);
@@ -554,4 +568,5 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let color = color_accum / f32(samples);
     image[pixel_index] = vec4<f32>(color, 1.0);
+    metrics[pixel_index] = pixel_metrics;
 }
