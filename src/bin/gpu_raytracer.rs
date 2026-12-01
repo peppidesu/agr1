@@ -8,8 +8,12 @@ use rust_raytracer::gpu_scene::*;
 use rust_raytracer::material::Material;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::sphere::Sphere;
+use rust_raytracer::texture::Texture;
 use rust_raytracer::vec3::Vec3;
 use wgpu::util::DeviceExt;
+
+// Same default environment map as the live raytracer
+const ENV_MAP_PATH: &str = "data/rogland_sunset_4k.exr";
 
 // Material constants
 const METALLIC_THRESHOLD: f32 = 0.5;
@@ -180,6 +184,45 @@ async fn run() -> Result<()> {
         mapped_at_creation: false,
     });
 
+    // Environment map (bindings 5/6 in raytracer.wgsl). The shader samples this for
+    // sky lighting; the EXR is already tonemapped to 8-bit RGB by Texture::from_exr.
+    let env_texture = Texture::from_exr(ENV_MAP_PATH)
+        .map_err(|err| anyhow!("failed to load environment map '{ENV_MAP_PATH}': {err}"))?;
+    let mut env_rgba = Vec::with_capacity((env_texture.width * env_texture.height * 4) as usize);
+    for rgb in env_texture.data.chunks_exact(3) {
+        env_rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    let environment_texture = device.create_texture_with_data(
+        &queue,
+        &wgpu::TextureDescriptor {
+            label: Some("environment-texture"),
+            size: wgpu::Extent3d {
+                width: env_texture.width,
+                height: env_texture.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &env_rgba,
+    );
+    let environment_view = environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let environment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("environment-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("raytracer-bind-layout"),
         entries: &[
@@ -233,6 +276,22 @@ async fn run() -> Result<()> {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
 
@@ -259,6 +318,14 @@ async fn run() -> Result<()> {
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: bvh_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&environment_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&environment_sampler),
             },
         ],
     });
