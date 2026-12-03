@@ -1,7 +1,19 @@
 use crate::material::Material;
 use crate::vec3::Vec3;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
+use std::sync::Arc;
+
+/// A decoded 8-bit RGBA image used as a base color texture.
+pub struct TextureImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decoded glTF images by image index (`None` when an image could not be decoded).
+type ImageCache = HashMap<usize, Option<Arc<TextureImage>>>;
 
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -11,6 +23,35 @@ pub struct Mesh {
     pub normals: Vec<Vec3>,
     pub texture_coords: Vec<(f64, f64)>,
     pub material: Material,
+    /// Base color texture (multiplied with `material.color`), sampled with `texture_coords`.
+    pub base_color_texture: Option<Arc<TextureImage>>,
+}
+
+/// Decodes an image embedded in the GLB (cached per image). Images that are external files
+/// or fail to decode yield `None`, so the mesh falls back to its base color.
+fn load_gltf_image(
+    image: &gltf::Image,
+    blob: Option<&[u8]>,
+    cache: &mut ImageCache,
+) -> Option<Arc<TextureImage>> {
+    cache
+        .entry(image.index())
+        .or_insert_with(|| {
+            let gltf::image::Source::View { view, .. } = image.source() else {
+                return None;
+            };
+            if !matches!(view.buffer().source(), gltf::buffer::Source::Bin) {
+                return None;
+            }
+            let bytes = blob?.get(view.offset()..view.offset() + view.length())?;
+            let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+            Some(Arc::new(TextureImage {
+                width: decoded.width(),
+                height: decoded.height(),
+                rgba: decoded.into_raw(),
+            }))
+        })
+        .clone()
 }
 
 impl Mesh {
@@ -27,6 +68,7 @@ impl Mesh {
             normals,
             texture_coords,
             material,
+            base_color_texture: None,
         }
     }
     fn from_obj_reader<R: BufRead>(
@@ -139,6 +181,7 @@ impl Mesh {
             .ok_or("glb contains no scene")?;
 
         let mut meshes = Vec::new();
+        let mut images = ImageCache::new();
         let mut stack: Vec<(gltf::Node, Mat4)> =
             scene.nodes().map(|node| (node, IDENTITY)).collect();
         while let Some((node, parent)) = stack.pop() {
@@ -148,9 +191,13 @@ impl Mesh {
             }
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
-                    if let Some(loaded) =
-                        Self::from_gltf_primitive(&primitive, &world, buffer_data)?
-                    {
+                    if let Some(loaded) = Self::from_gltf_primitive(
+                        &primitive,
+                        &world,
+                        buffer_data,
+                        blob,
+                        &mut images,
+                    )? {
                         meshes.push(loaded);
                     }
                 }
@@ -164,6 +211,8 @@ impl Mesh {
         primitive: &gltf::Primitive,
         world: &Mat4,
         buffer_data: impl Clone + for<'b> Fn(gltf::Buffer<'b>) -> Option<&'s [u8]>,
+        blob: Option<&[u8]>,
+        images: &mut ImageCache,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             return Ok(None);
@@ -204,20 +253,33 @@ impl Mesh {
                 tri.swap(1, 2);
             }
         }
-        let texture_coords = match reader.read_tex_coords(0) {
+        let pbr = primitive.material().pbr_metallic_roughness();
+        let base_color_info = pbr.base_color_texture();
+        let uv_set = base_color_info.as_ref().map_or(0, |info| info.tex_coord());
+        let texture_coords = match reader.read_tex_coords(uv_set) {
             Some(uvs) => uvs.into_f32().map(|[u, v]| (u as f64, v as f64)).collect(),
             None => Vec::new(),
         };
 
-        let pbr = primitive.material().pbr_metallic_roughness();
         let [r, g, b, _] = pbr.base_color_factor();
         let material = Material::new_mixed(
             Vec3::new(r as f64, g as f64, b as f64),
             pbr.roughness_factor() as f64,
             pbr.metallic_factor() as f64,
         );
+        let strength = primitive.material().emissive_strength().unwrap_or(1.0);
+        let [er, eg, eb] = primitive.material().emissive_factor();
+        let material = material.with_emissive(Vec3::new(
+            (er * strength) as f64,
+            (eg * strength) as f64,
+            (eb * strength) as f64,
+        ));
 
         let mut mesh = Mesh::new(vertices, faces, normals, texture_coords, material);
+        if !mesh.texture_coords.is_empty() {
+            mesh.base_color_texture = base_color_info
+                .and_then(|info| load_gltf_image(&info.texture().source(), blob, images));
+        }
         if mesh.normals.is_empty() {
             mesh.compute_normals();
         }

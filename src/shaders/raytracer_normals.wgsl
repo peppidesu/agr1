@@ -24,6 +24,8 @@ struct Primitive {
     n0: vec4<f32>,
     n1: vec4<f32>,
     n2: vec4<f32>,
+    uv01: vec4<f32>, // triangle texture coordinates: (u0, v0, u1, v1)
+    uv2: vec4<f32>,  // (u2, v2, _, _)
 };
 
 const PRIMITIVE_SPHERE: u32 = 1u;
@@ -31,6 +33,7 @@ const PRIMITIVE_SPHERE: u32 = 1u;
 struct Material {
     color: vec4<f32>,  // xyz: color, w: unused
     params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
+    emissive: vec4<f32>, // xyz: emitted radiance
 };
 
 struct BvhNode {

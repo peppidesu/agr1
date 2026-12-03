@@ -24,13 +24,16 @@ struct Primitive {
     n0: vec4<f32>,
     n1: vec4<f32>,
     n2: vec4<f32>,
+    uv01: vec4<f32>, // triangle texture coordinates: (u0, v0, u1, v1)
+    uv2: vec4<f32>,  // (u2, v2, _, _)
 };
 
 const PRIMITIVE_SPHERE: u32 = 1u;
 
 struct Material {
     color: vec4<f32>,  // xyz: color, w: unused
-    params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
+    params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: texture layer (< 0 = none)
+    emissive: vec4<f32>, // xyz: emitted radiance
 };
 
 struct BvhNode {
@@ -50,6 +53,7 @@ struct HitInfo {
     roughness: f32,
     metallic: f32,
     material_type: f32,
+    emission: vec3<f32>,
 };
 
 const PI: f32 = 3.141592653589793;
@@ -80,6 +84,13 @@ var environment_sampler: sampler;
 // Each invocation writes only its own slot, so no atomics are needed.
 @group(0) @binding(7)
 var<storage, read_write> metrics: array<PixelMetrics>;
+
+// Base color textures (sRGB, decoded to linear on sampling), one array layer each.
+@group(0) @binding(8)
+var base_color_textures: texture_2d_array<f32>;
+
+@group(0) @binding(9)
+var base_color_sampler: sampler;
 
 // Per-invocation accumulator (private = not shared between invocations).
 // Zero-initialised by default.
@@ -258,7 +269,7 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
 
 fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
+    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
 
     let v0 = prim.p0;
     let edge1 = prim.p1 - v0;
@@ -295,9 +306,16 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hit
         info.hit = true;
         let mat = materials[prim.material];
         info.color = mat.color.xyz;
+        if (mat.params.w >= 0.0) {
+            let uv = prim.uv01.xy * w + prim.uv01.zw * u + prim.uv2.xy * v;
+            let texel = textureSampleLevel(
+                base_color_textures, base_color_sampler, uv, i32(mat.params.w), 0.0);
+            info.color = info.color * texel.xyz;
+        }
         info.roughness = mat.params.x;
         info.metallic = mat.params.y;
         info.material_type = mat.params.z;
+        info.emission = mat.emissive.xyz;
     }
 
     return info;
@@ -305,7 +323,7 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hit
 
 fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
-    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
+    var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
 
     let center = prim.p0;
     let radius = prim.p1.x;
@@ -336,6 +354,7 @@ fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitIn
         info.roughness = mat.params.x;
         info.metallic = mat.params.y;
         info.material_type = mat.params.z;
+        info.emission = mat.emissive.xyz;
     }
 
     return info;
@@ -371,7 +390,7 @@ fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f
 }
 
 fn trace_ray_bvh(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
-    var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
+    var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
     let primitive_count = scene.resolution.z;
     if (primitive_count == 0u) {
         return closest_hit;
@@ -541,7 +560,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 sample * max_bounces + bounce + frame_seed * 1000u,
             );
 
-            // Surfaces are not emitters: lighting is gathered by tracing the
+            // Emissive surfaces add their radiance, weighted by the path so far.
+            if (any(hit.emission > vec3<f32>(0.0))) {
+                let emitted = throughput * hit.emission;
+                if (bounce == 0u) {
+                    radiance = radiance + emitted;
+                } else {
+                    radiance = radiance + clamp_firefly(emitted);
+                }
+            }
+
+            // Lighting from other sources is gathered by tracing the
             // scattered ray. With cosine-weighted diffuse sampling and stochastic
             // lobe selection, the throughput update is just *= albedo (the BRDF
             // weights and pdfs cancel), so the estimator stays energy conserving.

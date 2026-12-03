@@ -5,11 +5,12 @@
 
 use crate::camera::Camera;
 use crate::material::{Material, MaterialType};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, TextureImage};
 use crate::sphere::Sphere;
 use crate::vec3::Vec3;
 use bytemuck::{Pod, Zeroable};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// Primitive kind tags (must match `raytracer.wgsl`).
 pub const PRIMITIVE_TRIANGLE: u32 = 0;
@@ -33,14 +34,18 @@ pub struct GpuPrimitive {
     pub n0: [f32; 4],
     pub n1: [f32; 4],
     pub n2: [f32; 4],
+    /// Triangle texture coordinates: `uv01` = (u0, v0, u1, v1), `uv2` = (u2, v2, 0, 0).
+    pub uv01: [f32; 4],
+    pub uv2: [f32; 4],
 }
 
 /// Entry of the material table, referenced by [`GpuPrimitive::material`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuMaterial {
-    pub color: [f32; 4],  // xyz: color, w: unused
-    pub params: [f32; 4], // x: roughness, y: metallic, z: material_type (0 diffuse, 1 metallic, 2 glass), w: unused
+    pub color: [f32; 4],    // xyz: color, w: unused
+    pub params: [f32; 4], // x: roughness, y: metallic, z: material_type (0 diffuse, 1 metallic, 2 glass), w: base color texture layer (-1 = none)
+    pub emissive: [f32; 4], // xyz: emitted radiance, w: unused
 }
 
 #[repr(C)]
@@ -394,8 +399,9 @@ pub fn material_to_gpu(material: &Material) -> GpuMaterial {
             material.roughness as f32,
             material.metallic as f32,
             material_type,
-            0.0,
+            -1.0,
         ],
+        emissive: vec3_to_array(material.emissive, 0.0),
     }
 }
 
@@ -406,6 +412,8 @@ pub struct GpuGeometry {
     pub primitives: Vec<GpuPrimitive>,
     pub bvh_nodes: Vec<GpuBvhNode>,
     pub materials: Vec<GpuMaterial>,
+    /// Base color textures; a material's `params[3]` is an index into this list.
+    pub textures: Vec<Arc<TextureImage>>,
 }
 
 fn build_primitive(primitive: GpuPrimitive, bounds_min: Vec3, bounds_max: Vec3) -> BuildPrimitive {
@@ -427,6 +435,13 @@ fn mesh_primitives(mesh: &Mesh, material: u32, out: &mut Vec<BuildPrimitive>) {
         let n1 = mesh.normals.get(i1).copied().unwrap_or(face_normal);
         let n2 = mesh.normals.get(i2).copied().unwrap_or(face_normal);
 
+        let uv = |i: usize| {
+            mesh.texture_coords
+                .get(i)
+                .map_or((0.0, 0.0), |&(u, v)| (u as f32, v as f32))
+        };
+        let (uv0, uv1, uv2) = (uv(i0), uv(i1), uv(i2));
+
         let primitive = GpuPrimitive {
             p0: [v0.x as f32, v0.y as f32, v0.z as f32],
             kind: PRIMITIVE_TRIANGLE,
@@ -437,6 +452,8 @@ fn mesh_primitives(mesh: &Mesh, material: u32, out: &mut Vec<BuildPrimitive>) {
             n0: vec3_to_array(n0.normalize(), 0.0),
             n1: vec3_to_array(n1.normalize(), 0.0),
             n2: vec3_to_array(n2.normalize(), 0.0),
+            uv01: [uv0.0, uv0.1, uv1.0, uv1.1],
+            uv2: [uv2.0, uv2.1, 0.0, 0.0],
         };
         let (bounds_min, bounds_max) = triangle_bounds(v0, v1, v2);
         out.push(build_primitive(primitive, bounds_min, bounds_max));
@@ -465,10 +482,22 @@ fn sphere_primitive(sphere: &Sphere, material: u32) -> BuildPrimitive {
 pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
     let mut materials = Vec::with_capacity(meshes.len() + spheres.len());
     let mut primitives = Vec::new();
+    let mut textures: Vec<Arc<TextureImage>> = Vec::new();
 
     for mesh in meshes {
         let material = materials.len() as u32;
-        materials.push(material_to_gpu(&mesh.material));
+        let mut gpu_material = material_to_gpu(&mesh.material);
+        if let Some(texture) = &mesh.base_color_texture {
+            let layer = match textures.iter().position(|t| Arc::ptr_eq(t, texture)) {
+                Some(layer) => layer,
+                None => {
+                    textures.push(texture.clone());
+                    textures.len() - 1
+                }
+            };
+            gpu_material.params[3] = layer as f32;
+        }
+        materials.push(gpu_material);
         mesh_primitives(mesh, material, &mut primitives);
     }
     for sphere in spheres {
@@ -482,6 +511,7 @@ pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
             primitives: Vec::new(),
             bvh_nodes: Vec::new(),
             materials,
+            textures,
         };
     }
 
@@ -501,6 +531,7 @@ pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
         primitives: ordered,
         bvh_nodes: nodes,
         materials,
+        textures,
     }
 }
 

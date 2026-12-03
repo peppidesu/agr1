@@ -319,6 +319,66 @@ fn create_environment_texture(
     )
 }
 
+/// Largest edge of a base color texture layer; every texture is resized to a square layer
+/// of this size so they fit in one texture array.
+const TEXTURE_LAYER_SIZE: u32 = 1024;
+
+/// Uploads the base color textures as an sRGB texture array (one layer each). With no
+/// textures a single white layer is created so the binding is always valid.
+fn create_base_color_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textures: &[std::sync::Arc<crate::mesh::TextureImage>],
+) -> wgpu::Texture {
+    let size = TEXTURE_LAYER_SIZE;
+    let layers = textures.len().max(1) as u32;
+    let mut data = Vec::with_capacity((size * size * 4 * layers) as usize);
+    for texture in textures {
+        let source =
+            image::RgbaImage::from_raw(texture.width, texture.height, texture.rgba.clone())
+                .expect("texture buffer matches its dimensions");
+        let resized =
+            image::imageops::resize(&source, size, size, image::imageops::FilterType::Triangle);
+        data.extend_from_slice(resized.as_raw());
+    }
+    if textures.is_empty() {
+        data.resize((size * size * 4) as usize, 255);
+    }
+
+    device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("base-color-textures"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
+    )
+}
+
+/// Sampler for base color textures (glTF default wrapping: repeat).
+fn create_base_color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("base-color-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    })
+}
+
 /// Sampler for the equirectangular environment map (wraps horizontally, clamps vertically).
 fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -411,6 +471,8 @@ struct ComputeBindings<'a> {
     pub environment_view: &'a wgpu::TextureView,
     pub environment_sampler: &'a wgpu::Sampler,
     pub metrics: &'a wgpu::Buffer,
+    pub texture_view: &'a wgpu::TextureView,
+    pub texture_sampler: &'a wgpu::Sampler,
 }
 
 /// The single definition of the compute shader's binding layout. Keep in sync
@@ -454,6 +516,22 @@ fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
                 count: None,
             },
             buffer(7, read_write), // per-pixel metrics
+            wgpu::BindGroupLayoutEntry {
+                binding: 8, // base color textures
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 9, // base color sampler
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     })
 }
@@ -484,6 +562,8 @@ fn create_compute_bind_group(
                 wgpu::BindingResource::Sampler(bindings.environment_sampler),
             ),
             entry(7, bindings.metrics.as_entire_binding()),
+            entry(8, wgpu::BindingResource::TextureView(bindings.texture_view)),
+            entry(9, wgpu::BindingResource::Sampler(bindings.texture_sampler)),
         ],
     })
 }
@@ -541,6 +621,8 @@ pub struct Raytracer {
     heatmap: HeatmapPass,
     environment_texture: wgpu::Texture,
     environment_sampler: wgpu::Sampler,
+    base_color_textures: wgpu::Texture,
+    base_color_sampler: wgpu::Sampler,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     pipeline: wgpu::ComputePipeline,
@@ -588,6 +670,9 @@ impl Raytracer {
         let bvh = storage_buffer(device, "bvh-buffer", &scene.geometry.bvh_nodes);
         let materials = storage_buffer(device, "material-buffer", &scene.geometry.materials);
         let environment_sampler = create_environment_sampler(device);
+        let base_color_textures =
+            create_base_color_textures(device, queue, &scene.geometry.textures);
+        let base_color_sampler = create_base_color_sampler(device);
         let bind_group = Self::create_bind_group(
             device,
             &bind_group_layout,
@@ -598,6 +683,8 @@ impl Raytracer {
             &output,
             &environment_texture,
             &environment_sampler,
+            &base_color_textures,
+            &base_color_sampler,
         );
 
         Raytracer {
@@ -609,6 +696,8 @@ impl Raytracer {
             heatmap,
             environment_texture,
             environment_sampler,
+            base_color_textures,
+            base_color_sampler,
             bind_group_layout,
             bind_group,
             pipeline,
@@ -629,9 +718,15 @@ impl Raytracer {
         output: &OutputBuffers,
         environment_texture: &wgpu::Texture,
         environment_sampler: &wgpu::Sampler,
+        base_color_textures: &wgpu::Texture,
+        base_color_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         let environment_view =
             environment_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let texture_view = base_color_textures.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         create_compute_bind_group(
             device,
             layout,
@@ -644,6 +739,8 @@ impl Raytracer {
                 environment_view: &environment_view,
                 environment_sampler,
                 metrics: &output.metrics,
+                texture_view: &texture_view,
+                texture_sampler: base_color_sampler,
             },
         )
     }
@@ -659,6 +756,8 @@ impl Raytracer {
             &self.output,
             &self.environment_texture,
             &self.environment_sampler,
+            &self.base_color_textures,
+            &self.base_color_sampler,
         );
     }
 
@@ -669,7 +768,13 @@ impl Raytracer {
 
     /// Replaces all geometry (meshes and spheres, the BVH over them, the materials).
     /// Update the primitive and BVH node counts in the uniform too.
-    pub fn set_geometry(&mut self, device: &wgpu::Device, geometry: &GpuGeometry) {
+    pub fn set_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        geometry: &GpuGeometry,
+    ) {
+        self.base_color_textures = create_base_color_textures(device, queue, &geometry.textures);
         self.primitives = storage_buffer(device, "primitive-buffer", &geometry.primitives);
         self.bvh = storage_buffer(device, "bvh-buffer", &geometry.bvh_nodes);
         self.materials = storage_buffer(device, "material-buffer", &geometry.materials);

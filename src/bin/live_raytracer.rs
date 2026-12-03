@@ -1147,7 +1147,8 @@ impl State {
                 .collect();
 
             let geometry = build_geometry(self.bunny_mesh.as_slice(), &spheres);
-            self.raytracer.set_geometry(&self.device, &geometry);
+            self.raytracer
+                .set_geometry(&self.device, &self.queue, &geometry);
             self.scene_uniform.resolution[2] = geometry.primitives.len() as u32;
             self.scene_uniform.accel_info[0] = geometry.bvh_nodes.len() as u32;
             self.ui_state.applied_objects = self.ui_state.objects.clone();
@@ -2131,10 +2132,10 @@ async fn run(scene_path: Option<String>) -> Result<()> {
                     }
                     WindowEvent::KeyboardInput {
                         event: key_event, ..
-                    } =>
-                    {
+                    } => {
                         #[allow(clippy::collapsible_if)]
-                        if let winit::keyboard::PhysicalKey::Code(keycode) = key_event.physical_key {
+                        if let winit::keyboard::PhysicalKey::Code(keycode) = key_event.physical_key
+                        {
                             use winit::keyboard::KeyCode;
                             let idx = match keycode {
                                 KeyCode::KeyW => Some(0),
