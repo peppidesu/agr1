@@ -37,7 +37,8 @@ pub const NORMALS_SHADER: &str = include_str!("shaders/raytracer_normals.wgsl");
 pub struct DefaultScene {
     pub camera: Camera,
     /// The bunny as loaded, before rotation and scaling (the live UI re-derives from it).
-    pub original_bunny: Mesh,
+    /// `None` for scenes loaded from a file ([`Self::from_glb`]), which are not editable.
+    pub original_bunny: Option<Mesh>,
     /// Every mesh in the scene, already placed (here: just the bunny, rotated and scaled).
     pub meshes: Vec<Mesh>,
     pub spheres: Vec<Sphere>,
@@ -85,10 +86,62 @@ impl DefaultScene {
 
         DefaultScene {
             camera,
-            original_bunny,
+            original_bunny: Some(original_bunny),
             meshes: vec![bunny],
             spheres: vec![floor, metal, glass],
         }
+    }
+}
+
+impl DefaultScene {
+    /// A scene made only of the meshes in a `.glb` file (no bunny, no spheres), with the
+    /// camera placed on the +Z side looking at it, as glTF models usually face +Z.
+    ///
+    /// The model is recentered on the origin and scaled to a fixed size, so the
+    /// renderer's fixed epsilons work regardless of the units the file uses.
+    pub fn from_glb(width: u32, height: u32, path: &str) -> Result<Self> {
+        let mut meshes = Mesh::from_glb_file(path)
+            .map_err(|err| anyhow!("failed to load glb '{path}': {err}"))?;
+
+        let (mut min, mut max) = (
+            Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for v in meshes.iter().flat_map(|mesh| &mesh.vertices) {
+            min = Vec3::new(min.x.min(v.x), min.y.min(v.y), min.z.min(v.z));
+            max = Vec3::new(max.x.max(v.x), max.y.max(v.y), max.z.max(v.z));
+        }
+        let center = (min + max) * 0.5;
+        let radius = (max - min).length() * 0.5;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(anyhow!("glb '{path}' contains no triangle meshes"));
+        }
+
+        const FIT_RADIUS: f64 = 2.0;
+        let scale = FIT_RADIUS / radius;
+        for mesh in &mut meshes {
+            mesh.transform(scale, center * -scale);
+        }
+
+        // Back up far enough that the bounding sphere fits the vertical field of view.
+        let fov = 60.0_f64;
+        let distance = FIT_RADIUS / (fov.to_radians() / 2.0).sin() * 1.05;
+        // `look_direction` is the backward vector (rays go along its negation).
+        let camera = Camera::new(
+            Vec3::new(0.0, 0.0, distance),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            fov,
+            width as f64,
+            height as f64,
+        );
+
+        Ok(DefaultScene {
+            camera,
+            original_bunny: None,
+            meshes,
+            spheres: Vec::new(),
+        })
     }
 }
 

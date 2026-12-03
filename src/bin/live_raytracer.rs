@@ -66,6 +66,9 @@ struct UIState {
     // Track last applied mesh position to detect changes
     last_applied_mesh_position: [f32; 3],
 
+    // The scene came from a glb file: the mesh and object editors are disabled
+    scene_locked: bool,
+
     // Scene objects
     objects: Vec<SceneObject>,
     // The objects the GPU geometry was last built from, to skip BVH rebuilds when
@@ -121,9 +124,9 @@ struct State {
     scene_uniform: SceneUniform,
 
     // Scene meshes
-    #[allow(dead_code)]
-    bunny_mesh: Mesh,
-    original_mesh: Mesh,
+    // `None` when the scene was loaded from a glb file (then the scene is not editable)
+    bunny_mesh: Option<Mesh>,
+    original_mesh: Option<Mesh>,
 
     // Camera control
     camera_position: Vec3,
@@ -298,55 +301,62 @@ impl State {
         Ok(())
     }
 
-    async fn new(window: Arc<winit::window::Window>) -> Result<Self> {
+    /// `scene_path`: a .glb file to render instead of the default scene (native only).
+    async fn new(window: Arc<winit::window::Window>, scene_path: Option<String>) -> Result<Self> {
         let size = window.inner_size();
         // Some web platforms report zero-sized canvases until the first layout pass; clamp to 1 so surface configuration succeeds.
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        // Setup scene. The scene itself is shared with the offline renderer; only the
-        // bunny loading differs per platform.
-        #[cfg(not(target_arch = "wasm32"))]
-        let original_bunny = Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
-            .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
-
-        #[cfg(target_arch = "wasm32")]
-        let original_bunny = {
-            let bunny_obj = include_str!("../../data/bunny.obj");
-            log::info!(
-                "🔍 WASM BUILD: Embedded OBJ data length: {} bytes",
-                bunny_obj.len()
-            );
-
-            if bunny_obj.is_empty() {
-                log::error!("❌ CRITICAL: Embedded OBJ data is EMPTY!");
-                return Err(anyhow!("Embedded bunny.obj is empty"));
-            }
-
-            let original =
-                Mesh::from_obj_str(bunny_obj, DefaultScene::bunny_material()).map_err(|err| {
-                    log::error!("❌ Failed to parse OBJ: {}", err);
-                    anyhow!("failed to parse embedded bunny OBJ: {err}")
-                })?;
-
-            log::info!(
-                "✅ Parsed mesh: {} vertices, {} faces",
-                original.vertices.len(),
-                original.faces.len() / 3
-            );
-
-            if original.vertices.is_empty() {
-                log::error!("❌ CRITICAL: Mesh has NO VERTICES after parsing!");
-                return Err(anyhow!("Mesh has no vertices"));
-            }
-            original
-        };
-
         let render_settings = RenderSettings {
             samples_per_pixel: 1, // 1 sample for real-time interactivity
             max_bounces: 2,       // Reduced bounces for speed
         };
-        let scene = DefaultScene::new(width, height, original_bunny);
+        let scene_locked = scene_path.is_some();
+        let scene = match scene_path.as_deref() {
+            Some(path) => DefaultScene::from_glb(width, height, path)?,
+            None => {
+                // Setup scene. The scene itself is shared with the offline renderer; only the
+                // bunny loading differs per platform.
+                #[cfg(not(target_arch = "wasm32"))]
+                let original_bunny =
+                    Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
+                        .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
+
+                #[cfg(target_arch = "wasm32")]
+                let original_bunny = {
+                    let bunny_obj = include_str!("../../data/bunny.obj");
+                    log::info!(
+                        "🔍 WASM BUILD: Embedded OBJ data length: {} bytes",
+                        bunny_obj.len()
+                    );
+
+                    if bunny_obj.is_empty() {
+                        log::error!("❌ CRITICAL: Embedded OBJ data is EMPTY!");
+                        return Err(anyhow!("Embedded bunny.obj is empty"));
+                    }
+
+                    let original = Mesh::from_obj_str(bunny_obj, DefaultScene::bunny_material())
+                        .map_err(|err| {
+                            log::error!("❌ Failed to parse OBJ: {}", err);
+                            anyhow!("failed to parse embedded bunny OBJ: {err}")
+                        })?;
+
+                    log::info!(
+                        "✅ Parsed mesh: {} vertices, {} faces",
+                        original.vertices.len(),
+                        original.faces.len() / 3
+                    );
+
+                    if original.vertices.is_empty() {
+                        log::error!("❌ CRITICAL: Mesh has NO VERTICES after parsing!");
+                        return Err(anyhow!("Mesh has no vertices"));
+                    }
+                    original
+                };
+                DefaultScene::new(width, height, original_bunny)
+            }
+        };
         let scene_data = GpuSceneData::new(&scene, width, height, render_settings);
         log::info!(
             "GPU data: {} primitives, {} BVH nodes",
@@ -360,10 +370,12 @@ impl State {
             meshes,
             ..
         } = scene;
-        let bunny = meshes
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("default scene has no mesh"))?;
+        // Only the default scene has an editable bunny; a glb scene is shown as loaded.
+        let bunny = if scene_locked {
+            None
+        } else {
+            meshes.into_iter().next()
+        };
 
         // Create WGPU instance
         let instance = wgpu::Instance::default();
@@ -721,16 +733,19 @@ impl State {
             samples_per_pixel: render_settings.samples_per_pixel,
             max_bounces: render_settings.max_bounces,
             heatmap: None,
-            mesh_color: [
-                bunny.material.color.x as f32,
-                bunny.material.color.y as f32,
-                bunny.material.color.z as f32,
-            ],
+            mesh_color: bunny.as_ref().map_or([1.0; 3], |bunny| {
+                [
+                    bunny.material.color.x as f32,
+                    bunny.material.color.y as f32,
+                    bunny.material.color.z as f32,
+                ]
+            }),
             mesh_position: [0.0, -1.0, 4.0],
             mesh_roughness: 0.5,
             mesh_metallic: 0.0,
             last_applied_mesh_position: [0.0, -1.0, 4.0],
             applied_objects: Vec::new(),
+            scene_locked,
             objects: vec![
                 SceneObject {
                     name: "Ground Sphere".to_string(),
@@ -796,7 +811,13 @@ impl State {
             environment_path: active_environment.clone(),
             pending_environment_change: None,
             camera_position: camera.position,
-            camera_yaw: 180.0, // Start looking at +Z (toward the scene)
+            // Start facing the scene: the default scene is along +Z; a glb scene is framed by
+            // its camera. (`look_direction` is the backward vector: forward = (sin yaw, _, cos yaw).)
+            camera_yaw: camera
+                .look_direction
+                .x
+                .atan2(camera.look_direction.z)
+                .to_degrees(),
             camera_pitch: 0.0,
             camera,
             scene_uniform,
@@ -1014,24 +1035,33 @@ impl State {
             default_ambient.z as f32,
             self.ui_state.environment_strength,
         ];
+        // A scene loaded from a glb file is never edited: its geometry stays as uploaded.
         // Check if mesh properties have changed
-        let mesh_changed = self.bunny_mesh.material.color.x != self.ui_state.mesh_color[0] as f64
-            || self.bunny_mesh.material.color.y != self.ui_state.mesh_color[1] as f64
-            || self.bunny_mesh.material.color.z != self.ui_state.mesh_color[2] as f64
-            || self.bunny_mesh.material.roughness != self.ui_state.mesh_roughness as f64
-            || self.bunny_mesh.material.metallic != self.ui_state.mesh_metallic as f64
-            || Self::position_changed(
-                &self.ui_state.last_applied_mesh_position,
-                &self.ui_state.mesh_position,
-            );
+        let mesh_changed = match &self.bunny_mesh {
+            Some(bunny) => {
+                bunny.material.color.x != self.ui_state.mesh_color[0] as f64
+                    || bunny.material.color.y != self.ui_state.mesh_color[1] as f64
+                    || bunny.material.color.z != self.ui_state.mesh_color[2] as f64
+                    || bunny.material.roughness != self.ui_state.mesh_roughness as f64
+                    || bunny.material.metallic != self.ui_state.mesh_metallic as f64
+                    || Self::position_changed(
+                        &self.ui_state.last_applied_mesh_position,
+                        &self.ui_state.mesh_position,
+                    )
+            }
+            None => false,
+        };
 
-        let objects_changed = self.ui_state.objects != self.ui_state.applied_objects;
+        let objects_changed =
+            !self.ui_state.scene_locked && self.ui_state.objects != self.ui_state.applied_objects;
 
         // The meshes and spheres share one BVH, so a change to either rebuilds the lot.
-        if mesh_changed || objects_changed {
+        if let (true, Some(original_mesh)) =
+            (mesh_changed || objects_changed, self.original_mesh.as_ref())
+        {
             if mesh_changed {
                 // Rebuild mesh with new transformations
-                let mut mesh = self.original_mesh.clone();
+                let mut mesh = original_mesh.clone();
 
                 mesh.material = Material::new_mixed(
                     Vec3::new(
@@ -1053,7 +1083,7 @@ impl State {
                         self.ui_state.mesh_position[2] as f64,
                     ),
                 );
-                self.bunny_mesh = mesh;
+                self.bunny_mesh = Some(mesh);
                 self.ui_state.last_applied_mesh_position = self.ui_state.mesh_position;
             }
 
@@ -1085,7 +1115,7 @@ impl State {
                 })
                 .collect();
 
-            let geometry = build_geometry(std::slice::from_ref(&self.bunny_mesh), &spheres);
+            let geometry = build_geometry(self.bunny_mesh.as_slice(), &spheres);
             self.raytracer.set_geometry(&self.device, &geometry);
             self.scene_uniform.resolution[2] = geometry.primitives.len() as u32;
             self.scene_uniform.accel_info[0] = geometry.bvh_nodes.len() as u32;
@@ -1300,6 +1330,10 @@ impl State {
                             });
 
                             ui.add_space(10.0);
+                            if ui_state.scene_locked {
+                                ui.label("Scene loaded from a glb file: the mesh and objects can't be edited.");
+                            }
+                            ui.add_enabled_ui(!ui_state.scene_locked, |ui| {
                             ui.collapsing("Mesh", |ui| {
                                 ui.label("Bunny Color:");
                                 if ui.color_edit_button_rgb(&mut ui_state.mesh_color).changed() {
@@ -1475,6 +1509,7 @@ impl State {
                                 if ui.button("+ Add Sphere").clicked() {
                                     ui_state.show_add_object_dialog = true;
                                 }
+                            });
                             });
                         });
                     });
@@ -1877,7 +1912,19 @@ impl State {
 // Platform-specific entry points
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<()> {
-    pollster::block_on(run())
+    use clap::Parser;
+
+    /// Interactive GPU path tracer.
+    #[derive(Debug, Parser)]
+    #[command(version)]
+    struct Cli {
+        /// Render the meshes of this .glb file instead of the default scene. The scene
+        /// editor is disabled for it.
+        #[arg(long, value_name = "FILE")]
+        scene: Option<String>,
+    }
+
+    pollster::block_on(run(Cli::parse().scene))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1914,7 +1961,7 @@ pub fn start() {
     });
 }
 
-async fn run() -> Result<()> {
+async fn run(scene_path: Option<String>) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     log::info!("Creating event loop...");
 
@@ -1989,7 +2036,7 @@ async fn run() -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     log::info!("Calling State::new()...");
 
-    let mut state = State::new(window.clone())
+    let mut state = State::new(window.clone(), scene_path)
         .await
         .context("Failed to create State")?;
 

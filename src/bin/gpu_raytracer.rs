@@ -16,6 +16,10 @@ const ENV_MAP_PATH: &str = "data/rogland_sunset_4k.exr";
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
+    /// Render the meshes of this .glb file instead of the default scene
+    #[arg(long, value_name = "FILE")]
+    scene: Option<String>,
+
     /// Write a heatmap of a per-pixel statistic to stdout instead of the rendered image
     #[arg(long, value_enum, value_name = "METRIC")]
     heatmap: Option<HeatmapMetric>,
@@ -77,10 +81,16 @@ async fn run(options: Cli) -> Result<()> {
     let width: u32 = 800;
     let height: u32 = 600;
 
-    // The same default scene as the live renderer, rendered at higher quality.
-    let original_bunny = Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
-        .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
-    let scene = DefaultScene::new(width, height, original_bunny);
+    // The same default scene as the live renderer (or a glb file), rendered at higher quality.
+    let scene = match &options.scene {
+        Some(path) => DefaultScene::from_glb(width, height, path)?,
+        None => {
+            let original_bunny =
+                Mesh::from_obj_file("data/bunny.obj", DefaultScene::bunny_material())
+                    .map_err(|err| anyhow!("failed to load bunny OBJ: {err}"))?;
+            DefaultScene::new(width, height, original_bunny)
+        }
+    };
     let scene_data = GpuSceneData::new(
         &scene,
         width,
@@ -195,7 +205,6 @@ async fn run(options: Cli) -> Result<()> {
             }
         }
     }
-
 
     Ok(())
 }

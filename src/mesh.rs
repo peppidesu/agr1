@@ -112,6 +112,118 @@ impl Mesh {
         Self::from_obj_reader(reader, material)
     }
 
+    /// Loads every triangle mesh from a binary glTF (`.glb`) file. See [`Self::from_glb_bytes`].
+    pub fn from_glb_file(file_path: &str) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
+        Self::from_glb_bytes(&std::fs::read(file_path)?)
+    }
+
+    /// Loads every triangle mesh from the bytes of a binary glTF (`.glb`).
+    ///
+    /// Each glTF primitive becomes one `Mesh`, with its node transforms already applied, so
+    /// the result can be handed straight to the renderer. The material comes from the
+    /// primitive's PBR base color, roughness and metallic factors (textures, animations,
+    /// skinning and morph targets are ignored). Only the geometry embedded in the GLB is
+    /// read; external `.bin` files are not supported.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn from_glb_bytes(data: &[u8]) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
+        let gltf = gltf::Gltf::from_slice(data)?;
+        let blob = gltf.blob.as_deref();
+        let buffer_data = |buffer: gltf::Buffer| match buffer.source() {
+            gltf::buffer::Source::Bin => blob,
+            gltf::buffer::Source::Uri(_) => None,
+        };
+
+        let scene = gltf
+            .default_scene()
+            .or_else(|| gltf.scenes().next())
+            .ok_or("glb contains no scene")?;
+
+        let mut meshes = Vec::new();
+        let mut stack: Vec<(gltf::Node, Mat4)> =
+            scene.nodes().map(|node| (node, IDENTITY)).collect();
+        while let Some((node, parent)) = stack.pop() {
+            let world = mat4_mul(&parent, &node.transform().matrix());
+            for child in node.children() {
+                stack.push((child, world));
+            }
+            if let Some(mesh) = node.mesh() {
+                for primitive in mesh.primitives() {
+                    if let Some(loaded) =
+                        Self::from_gltf_primitive(&primitive, &world, buffer_data)?
+                    {
+                        meshes.push(loaded);
+                    }
+                }
+            }
+        }
+        Ok(meshes)
+    }
+
+    /// `None` for primitives that are not triangle lists or have no positions.
+    fn from_gltf_primitive<'s>(
+        primitive: &gltf::Primitive,
+        world: &Mat4,
+        buffer_data: impl Clone + for<'b> Fn(gltf::Buffer<'b>) -> Option<&'s [u8]>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        if primitive.mode() != gltf::mesh::Mode::Triangles {
+            return Ok(None);
+        }
+        let reader = primitive.reader(buffer_data);
+        let Some(positions) = reader.read_positions() else {
+            if primitive.get(&gltf::Semantic::Positions).is_some() {
+                return Err("glb geometry is not embedded in the file".into());
+            }
+            return Ok(None);
+        };
+
+        let normal_matrix = normal_matrix(world);
+        let vertices: Vec<Vec3> = positions
+            .map(|[x, y, z]| transform_point(world, Vec3::new(x as f64, y as f64, z as f64)))
+            .collect();
+        let normals: Vec<Vec3> = match reader.read_normals() {
+            Some(normals) => normals
+                .map(|[x, y, z]| {
+                    let n =
+                        transform_vector(&normal_matrix, Vec3::new(x as f64, y as f64, z as f64));
+                    n.normalize()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut faces: Vec<usize> = match reader.read_indices() {
+            Some(indices) => indices.into_u32().map(|i| i as usize).collect(),
+            None => (0..vertices.len()).collect(),
+        };
+        faces.truncate(faces.len() / 3 * 3);
+        if faces.iter().any(|&i| i >= vertices.len()) {
+            return Err("glb index out of range".into());
+        }
+        // A mirroring transform flips the winding; swap two vertices to restore it.
+        if mat3_determinant(world) < 0.0 {
+            for tri in faces.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+        let texture_coords = match reader.read_tex_coords(0) {
+            Some(uvs) => uvs.into_f32().map(|[u, v]| (u as f64, v as f64)).collect(),
+            None => Vec::new(),
+        };
+
+        let pbr = primitive.material().pbr_metallic_roughness();
+        let [r, g, b, _] = pbr.base_color_factor();
+        let material = Material::new_mixed(
+            Vec3::new(r as f64, g as f64, b as f64),
+            pbr.roughness_factor() as f64,
+            pbr.metallic_factor() as f64,
+        );
+
+        let mut mesh = Mesh::new(vertices, faces, normals, texture_coords, material);
+        if mesh.normals.is_empty() {
+            mesh.compute_normals();
+        }
+        Ok(Some(mesh))
+    }
+
     /// Transform the mesh by scaling and translating
     pub fn transform(&mut self, scale: f64, translation: Vec3) {
         for vertex in &mut self.vertices {
@@ -187,6 +299,65 @@ impl Mesh {
     }
 }
 
+/// Column-major 4x4 matrix, as glTF stores node transforms.
+type Mat4 = [[f32; 4]; 4];
+
+const IDENTITY: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// `a * b` (apply `b` first).
+fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = (0..4).map(|k| a[k][row] * b[col][k]).sum();
+        }
+    }
+    out
+}
+
+fn transform_point(m: &Mat4, p: Vec3) -> Vec3 {
+    let f = |row: usize| {
+        m[0][row] as f64 * p.x + m[1][row] as f64 * p.y + m[2][row] as f64 * p.z + m[3][row] as f64
+    };
+    Vec3::new(f(0), f(1), f(2))
+}
+
+/// Applies the upper 3x3 of `m` (no translation).
+fn transform_vector(m: &Mat4, v: Vec3) -> Vec3 {
+    let f = |row: usize| m[0][row] as f64 * v.x + m[1][row] as f64 * v.y + m[2][row] as f64 * v.z;
+    Vec3::new(f(0), f(1), f(2))
+}
+
+fn mat3_determinant(m: &Mat4) -> f64 {
+    let c = |col: usize, row: usize| m[col][row] as f64;
+    c(0, 0) * (c(1, 1) * c(2, 2) - c(2, 1) * c(1, 2))
+        - c(1, 0) * (c(0, 1) * c(2, 2) - c(2, 1) * c(0, 2))
+        + c(2, 0) * (c(0, 1) * c(1, 2) - c(1, 1) * c(0, 2))
+}
+
+/// The matrix that transforms normals: the inverse transpose of the upper 3x3, which is
+/// proportional to its cofactor matrix (callers renormalize, so the scale doesn't matter).
+fn normal_matrix(m: &Mat4) -> Mat4 {
+    let c = |col: usize, row: usize| m[col][row];
+    let cof = |col: usize, row: usize| {
+        let (c1, c2) = ((col + 1) % 3, (col + 2) % 3);
+        let (r1, r2) = ((row + 1) % 3, (row + 2) % 3);
+        c(c1, r1) * c(c2, r2) - c(c1, r2) * c(c2, r1)
+    };
+    let mut out = IDENTITY;
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col][row] = cof(col, row);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +380,71 @@ mod tests {
         assert_eq!(mesh.faces.len(), 3);
         assert_eq!(mesh.vertices[0], Vec3::new(0.0, 0.0, 0.0));
         assert_eq!(mesh.faces[0], 0);
+    }
+
+    /// A GLB with one triangle in a node translated by (0, 0, 5) and scaled by 2.
+    fn triangle_glb() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+            "nodes":[{{"mesh":0,"translation":[0,0,5],"scale":[2,2,2]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1,0.5,0.25,1],
+            "metallicFactor":1.0,"roughnessFactor":0.2}}}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+            "min":[0,0,0],"max":[1,1,0]}}],
+            "bufferViews":[{{"buffer":0,"byteLength":{len}}}],
+            "buffers":[{{"byteLength":{len}}}]}}"#,
+            len = bin.len()
+        );
+        let mut json = json.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn mesh_from_glb_bytes() {
+        let meshes = Mesh::from_glb_bytes(&triangle_glb()).unwrap();
+        assert_eq!(meshes.len(), 1);
+        let mesh = &meshes[0];
+
+        // The node transform is baked into the vertices.
+        assert_eq!(mesh.faces, vec![0, 1, 2]);
+        assert_eq!(mesh.vertices[0], Vec3::new(0.0, 0.0, 5.0));
+        assert_eq!(mesh.vertices[1], Vec3::new(2.0, 0.0, 5.0));
+        assert_eq!(mesh.vertices[2], Vec3::new(0.0, 2.0, 5.0));
+        // No normals in the file: they are computed (the triangle faces +Z).
+        assert_eq!(mesh.normals.len(), 3);
+        assert!((mesh.normals[0].z - 1.0).abs() < 1e-9);
+        // The PBR factors become the material.
+        assert_eq!(mesh.material.color, Vec3::new(1.0, 0.5, 0.25));
+        assert!((mesh.material.roughness - 0.2).abs() < 1e-6);
+        assert_eq!(
+            mesh.material.material_type,
+            crate::material::MaterialType::Metallic
+        );
+    }
+
+    #[test]
+    fn glb_rejects_garbage() {
+        assert!(Mesh::from_glb_bytes(b"not a glb").is_err());
     }
 }

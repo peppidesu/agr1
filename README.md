@@ -53,6 +53,10 @@ cargo build --bin gpu_raytracer --release
 ./target/release/gpu_raytracer > output.ppm
 ```
 
+Both `gpu_raytracer` and `live_raytracer` accept `--scene model.glb` to render the meshes of a
+binary glTF file instead of the default scene (the camera is framed automatically, and the live
+renderer's scene editor is disabled). Animations, skinning and textures are ignored.
+
 **Use this when:**
 
 - Rendering high-quality final images
