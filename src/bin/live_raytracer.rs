@@ -133,6 +133,10 @@ struct State {
     camera_yaw: f64,   // Rotation around Y axis
     camera_pitch: f64, // Rotation up/down
 
+    // Translation controls: held keys as (forward, back, left, right, up, down)
+    move_keys: [bool; 6],
+    move_speed: f64, // world units per second
+
     // Mouse state
     last_mouse_pos: Option<(f64, f64)>,
     mouse_pressed: bool,
@@ -821,6 +825,8 @@ impl State {
             camera_pitch: 0.0,
             camera,
             scene_uniform,
+            move_keys: [false; 6],
+            move_speed: 2.0,
             last_mouse_pos: None,
             mouse_pressed: false,
             use_raytracing: true, // Start with raytracing mode
@@ -968,6 +974,8 @@ impl State {
     }
 
     fn update_camera(&mut self, _delta_time: f64) {
+        self.apply_translation(_delta_time);
+
         // Calculate camera direction from yaw and pitch
         // Yaw: 0° = +Z, 90° = +X, 180° = -Z, 270° = -X
         let yaw_rad = self.camera_yaw.to_radians();
@@ -996,6 +1004,29 @@ impl State {
         // Upload to GPU
         self.raytracer
             .write_uniform(&self.queue, &self.scene_uniform);
+    }
+
+    /// Moves the camera according to the held movement keys (WASD + Q/E).
+    fn apply_translation(&mut self, delta_time: f64) {
+        let [fwd, back, left, right, up, down] = self.move_keys;
+        let axis = |pos: bool, neg: bool| pos as i8 as f64 - neg as i8 as f64;
+        let (f, r, u) = (axis(fwd, back), axis(right, left), axis(up, down));
+        if (f == 0.0 && r == 0.0 && u == 0.0) || delta_time <= 0.0 {
+            return;
+        }
+
+        // `look_direction` is the backward vector, so the camera looks along its negation.
+        let yaw = self.camera_yaw.to_radians();
+        let pitch = self.camera_pitch.to_radians();
+        let forward = -Vec3::new(yaw.sin(), -pitch.sin(), yaw.cos()).normalize();
+        let right_dir = self.camera.up.cross(&forward).normalize();
+
+        let step = self.move_speed * delta_time.min(0.1);
+        self.camera_position = self.camera_position
+            + forward * (f * step)
+            + right_dir * (r * step)
+            + self.camera.up * (u * step);
+        self.camera_moved = true;
     }
 
     fn position_changed(pos1: &[f32; 3], pos2: &[f32; 3]) -> bool {
@@ -2103,6 +2134,21 @@ async fn run(scene_path: Option<String>) -> Result<()> {
                     } =>
                     {
                         #[allow(clippy::collapsible_if)]
+                        if let winit::keyboard::PhysicalKey::Code(keycode) = key_event.physical_key {
+                            use winit::keyboard::KeyCode;
+                            let idx = match keycode {
+                                KeyCode::KeyW => Some(0),
+                                KeyCode::KeyS => Some(1),
+                                KeyCode::KeyA => Some(2),
+                                KeyCode::KeyD => Some(3),
+                                KeyCode::KeyE => Some(4),
+                                KeyCode::KeyQ => Some(5),
+                                _ => None,
+                            };
+                            if let Some(i) = idx {
+                                state.move_keys[i] = key_event.state == ElementState::Pressed;
+                            }
+                        }
                         if key_event.state == ElementState::Pressed {
                             if let winit::keyboard::PhysicalKey::Code(keycode) =
                                 key_event.physical_key
