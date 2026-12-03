@@ -4,35 +4,49 @@
 // separate from the CPU Scene and Light structs.
 
 use crate::camera::Camera;
+use crate::material::{Material, MaterialType};
 use crate::mesh::Mesh;
 use crate::sphere::Sphere;
 use crate::vec3::Vec3;
 use bytemuck::{Pod, Zeroable};
 use std::cmp::Ordering;
 
+/// Primitive kind tags (must match `raytracer.wgsl`).
+pub const PRIMITIVE_TRIANGLE: u32 = 0;
+pub const PRIMITIVE_SPHERE: u32 = 1;
+
+/// One BVH primitive: a triangle or a sphere. Both live in the same buffer so a single
+/// BVH can span every mesh and sphere in the scene. Must match the WGSL `Primitive`.
+///
+/// - Triangle: `p0`, `p1`, `p2` are the vertices, `n0`..`n2` the vertex normals.
+/// - Sphere: `p0` is the center, `p1[0]` the radius; the rest is unused.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct GpuTriangle {
-    pub v0: [f32; 4],
-    pub v1: [f32; 4],
-    pub v2: [f32; 4],
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GpuPrimitive {
+    pub p0: [f32; 3],
+    pub kind: u32,
+    pub p1: [f32; 3],
+    /// Index into the material table.
+    pub material: u32,
+    pub p2: [f32; 3],
+    pub _padding: u32,
     pub n0: [f32; 4],
     pub n1: [f32; 4],
     pub n2: [f32; 4],
 }
 
+/// Entry of the material table, referenced by [`GpuPrimitive::material`].
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct GpuSphere {
-    pub center_radius: [f32; 4], // xyz: center, w: radius
-    pub color: [f32; 4],         // xyz: color, w: unused
-    pub material: [f32; 4],      // x: roughness, y: metallic, z: material_type, w: unused
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuMaterial {
+    pub color: [f32; 4],  // xyz: color, w: unused
+    pub params: [f32; 4], // x: roughness, y: metallic, z: material_type (0 diffuse, 1 metallic, 2 glass), w: unused
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct SceneUniform {
-    pub resolution: [u32; 4], // width, height, triangle_count, sphere_count
+    pub resolution: [u32; 4], // width, height, primitive_count, unused
     pub camera_position: [f32; 4],
     pub lower_left_corner: [f32; 4],
     pub horizontal: [f32; 4],
@@ -40,8 +54,6 @@ pub struct SceneUniform {
     pub light_direction: [f32; 4], // xyz: direction, w: intensity
     pub light_color: [f32; 4],
     pub ambient_color: [f32; 4],
-    pub mesh_color: [f32; 4],
-    pub mesh_material: [f32; 4], // x: roughness, y: metallic, z: material_type (0.0=diffuse, 1.0=metallic), w: unused
     pub render_config: [u32; 4], // samples_per_pixel, max_bounces, padded_width_in_pixels, frame_seed
     pub accel_info: [u32; 4],    // bvh_node_count, reserved
 }
@@ -78,8 +90,8 @@ pub struct GpuBvhNode {
 }
 
 #[derive(Clone, Copy)]
-struct TrianglePrimitive {
-    triangle: GpuTriangle,
+struct BuildPrimitive {
+    primitive: GpuPrimitive,
     bounds_min: Vec3,
     bounds_max: Vec3,
     centroid: Vec3,
@@ -99,7 +111,7 @@ fn triangle_bounds(v0: Vec3, v1: Vec3, v2: Vec3) -> (Vec3, Vec3) {
     (min, max)
 }
 
-fn centroid_component(primitive: &TrianglePrimitive, axis: usize) -> f64 {
+fn centroid_component(primitive: &BuildPrimitive, axis: usize) -> f64 {
     match axis {
         0 => primitive.centroid.x,
         1 => primitive.centroid.y,
@@ -168,7 +180,7 @@ impl SahBin {
 /// `axis` come first. Returns the number of primitives on the left side.
 fn partition_indices(
     indices: &mut [usize],
-    primitives: &[TrianglePrimitive],
+    primitives: &[BuildPrimitive],
     axis: usize,
     split: f64,
 ) -> usize {
@@ -185,7 +197,7 @@ fn partition_indices(
 /// Sort `indices` along `axis` and return the median offset (always a valid,
 /// non-empty split for slices of length >= 2). Used as a fallback when SAH
 /// cannot find a useful split (e.g. coincident centroids).
-fn median_split(indices: &mut [usize], primitives: &[TrianglePrimitive], axis: usize) -> usize {
+fn median_split(indices: &mut [usize], primitives: &[BuildPrimitive], axis: usize) -> usize {
     indices.sort_by(|&a, &b| {
         centroid_component(&primitives[a], axis)
             .partial_cmp(&centroid_component(&primitives[b], axis))
@@ -209,12 +221,12 @@ fn merge_bounds(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> (Vec3, Ve
 }
 
 fn build_bvh_nodes(
-    primitives: &[TrianglePrimitive],
+    primitives: &[BuildPrimitive],
     indices: &mut [usize],
     start: usize,
     end: usize,
     nodes: &mut Vec<GpuBvhNode>,
-    output_triangles: &mut Vec<GpuTriangle>,
+    output_primitives: &mut Vec<GpuPrimitive>,
 ) -> (u32, Vec3, Vec3) {
     const MAX_LEAF_SIZE: usize = 4;
 
@@ -224,13 +236,13 @@ fn build_bvh_nodes(
     let count = end - start;
 
     if count <= MAX_LEAF_SIZE {
-        let first_prim = output_triangles.len() as u32;
+        let first_prim = output_primitives.len() as u32;
         let mut bounds_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut bounds_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
         for &idx in &indices[start..end] {
             let primitive = &primitives[idx];
-            output_triangles.push(primitive.triangle);
+            output_primitives.push(primitive.primitive);
             bounds_min.x = bounds_min.x.min(primitive.bounds_min.x);
             bounds_min.y = bounds_min.y.min(primitive.bounds_min.y);
             bounds_min.z = bounds_min.z.min(primitive.bounds_min.z);
@@ -352,9 +364,9 @@ fn build_bvh_nodes(
     let mid = start + left_count;
 
     let (left_child, left_min, left_max) =
-        build_bvh_nodes(primitives, indices, start, mid, nodes, output_triangles);
+        build_bvh_nodes(primitives, indices, start, mid, nodes, output_primitives);
     let (right_child, right_min, right_max) =
-        build_bvh_nodes(primitives, indices, mid, end, nodes, output_triangles);
+        build_bvh_nodes(primitives, indices, mid, end, nodes, output_primitives);
 
     let (bounds_min, bounds_max) = merge_bounds(left_min, left_max, right_min, right_max);
 
@@ -370,96 +382,125 @@ fn build_bvh_nodes(
     (node_index, bounds_min, bounds_max)
 }
 
-pub fn mesh_to_gpu_data(mesh: &Mesh) -> (Vec<GpuTriangle>, Vec<GpuBvhNode>) {
-    let mut primitives = Vec::with_capacity(mesh.faces.len() / 3);
+pub fn material_to_gpu(material: &Material) -> GpuMaterial {
+    let material_type = match material.material_type {
+        MaterialType::Diffuse => 0.0,
+        MaterialType::Metallic => 1.0,
+        MaterialType::Dielectric => 2.0,
+    };
+    GpuMaterial {
+        color: vec3_to_array(material.color, 1.0),
+        params: [
+            material.roughness as f32,
+            material.metallic as f32,
+            material_type,
+            0.0,
+        ],
+    }
+}
 
+/// Everything the shader needs to trace the scene's geometry: one primitive list, the
+/// single BVH over all of it, and the materials the primitives point into.
+pub struct GpuGeometry {
+    /// Triangles and spheres, in BVH leaf order.
+    pub primitives: Vec<GpuPrimitive>,
+    pub bvh_nodes: Vec<GpuBvhNode>,
+    pub materials: Vec<GpuMaterial>,
+}
+
+fn build_primitive(primitive: GpuPrimitive, bounds_min: Vec3, bounds_max: Vec3) -> BuildPrimitive {
+    BuildPrimitive {
+        primitive,
+        bounds_min,
+        bounds_max,
+        centroid: (bounds_min + bounds_max) * 0.5,
+    }
+}
+
+fn mesh_primitives(mesh: &Mesh, material: u32, out: &mut Vec<BuildPrimitive>) {
     for face in mesh.faces.chunks_exact(3) {
-        let i0 = face[0];
-        let i1 = face[1];
-        let i2 = face[2];
-
-        let v0 = mesh.vertices[i0];
-        let v1 = mesh.vertices[i1];
-        let v2 = mesh.vertices[i2];
+        let (i0, i1, i2) = (face[0], face[1], face[2]);
+        let (v0, v1, v2) = (mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2]);
 
         let face_normal = (v1 - v0).cross(&(v2 - v0)).normalize();
-
         let n0 = mesh.normals.get(i0).copied().unwrap_or(face_normal);
         let n1 = mesh.normals.get(i1).copied().unwrap_or(face_normal);
         let n2 = mesh.normals.get(i2).copied().unwrap_or(face_normal);
 
-        let triangle = GpuTriangle {
-            v0: vec3_to_array(v0, 0.0),
-            v1: vec3_to_array(v1, 0.0),
-            v2: vec3_to_array(v2, 0.0),
+        let primitive = GpuPrimitive {
+            p0: [v0.x as f32, v0.y as f32, v0.z as f32],
+            kind: PRIMITIVE_TRIANGLE,
+            p1: [v1.x as f32, v1.y as f32, v1.z as f32],
+            material,
+            p2: [v2.x as f32, v2.y as f32, v2.z as f32],
+            _padding: 0,
             n0: vec3_to_array(n0.normalize(), 0.0),
             n1: vec3_to_array(n1.normalize(), 0.0),
             n2: vec3_to_array(n2.normalize(), 0.0),
         };
-
-        let centroid = Vec3::new(
-            (v0.x + v1.x + v2.x) / 3.0,
-            (v0.y + v1.y + v2.y) / 3.0,
-            (v0.z + v1.z + v2.z) / 3.0,
-        );
-
         let (bounds_min, bounds_max) = triangle_bounds(v0, v1, v2);
+        out.push(build_primitive(primitive, bounds_min, bounds_max));
+    }
+}
 
-        primitives.push(TrianglePrimitive {
-            triangle,
-            bounds_min,
-            bounds_max,
-            centroid,
-        });
+fn sphere_primitive(sphere: &Sphere, material: u32) -> BuildPrimitive {
+    let c = sphere.center;
+    let r = sphere.radius;
+    let primitive = GpuPrimitive {
+        p0: [c.x as f32, c.y as f32, c.z as f32],
+        kind: PRIMITIVE_SPHERE,
+        p1: [r as f32, 0.0, 0.0],
+        material,
+        ..GpuPrimitive::zeroed()
+    };
+    build_primitive(
+        primitive,
+        Vec3::new(c.x - r, c.y - r, c.z - r),
+        Vec3::new(c.x + r, c.y + r, c.z + r),
+    )
+}
+
+/// Packs every mesh and sphere into one primitive list with a single global BVH over all
+/// of it. Each mesh and sphere gets one entry in the material table.
+pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
+    let mut materials = Vec::with_capacity(meshes.len() + spheres.len());
+    let mut primitives = Vec::new();
+
+    for mesh in meshes {
+        let material = materials.len() as u32;
+        materials.push(material_to_gpu(&mesh.material));
+        mesh_primitives(mesh, material, &mut primitives);
+    }
+    for sphere in spheres {
+        let material = materials.len() as u32;
+        materials.push(material_to_gpu(&sphere.material));
+        primitives.push(sphere_primitive(sphere, material));
     }
 
     if primitives.is_empty() {
-        return (Vec::new(), Vec::new());
+        return GpuGeometry {
+            primitives: Vec::new(),
+            bvh_nodes: Vec::new(),
+            materials,
+        };
     }
 
     let mut indices: Vec<usize> = (0..primitives.len()).collect();
     let mut nodes = Vec::new();
-    let mut triangles = Vec::with_capacity(primitives.len());
+    let mut ordered = Vec::with_capacity(primitives.len());
     build_bvh_nodes(
         &primitives,
         &mut indices,
         0,
         primitives.len(),
         &mut nodes,
-        &mut triangles,
+        &mut ordered,
     );
 
-    (triangles, nodes)
-}
-
-pub fn sphere_to_gpu(sphere: &Sphere) -> GpuSphere {
-    use crate::material::MaterialType;
-
-    let material_type = match sphere.material.material_type {
-        MaterialType::Diffuse => 0.0,
-        MaterialType::Metallic => 1.0,
-        MaterialType::Dielectric => 2.0,
-    };
-
-    GpuSphere {
-        center_radius: [
-            sphere.center.x as f32,
-            sphere.center.y as f32,
-            sphere.center.z as f32,
-            sphere.radius as f32,
-        ],
-        color: [
-            sphere.material.color.x as f32,
-            sphere.material.color.y as f32,
-            sphere.material.color.z as f32,
-            1.0,
-        ],
-        material: [
-            sphere.material.roughness as f32,
-            sphere.material.metallic as f32,
-            material_type,
-            0.0,
-        ],
+    GpuGeometry {
+        primitives: ordered,
+        bvh_nodes: nodes,
+        materials,
     }
 }
 
@@ -478,4 +519,126 @@ pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3) {
     let vertical = v * (2.0 * half_height);
 
     (lower_left_corner, horizontal, vertical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quad(offset: Vec3, material: Material) -> Mesh {
+        let vertices = vec![
+            offset,
+            offset + Vec3::new(1.0, 0.0, 0.0),
+            offset + Vec3::new(1.0, 1.0, 0.0),
+            offset + Vec3::new(0.0, 1.0, 0.0),
+        ];
+        Mesh::new(
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            Vec::new(),
+            Vec::new(),
+            material,
+        )
+    }
+
+    /// Triangles of every mesh plus every sphere, with one material entry each.
+    #[test]
+    fn geometry_combines_meshes_and_spheres() {
+        let red = Material::new(Vec3::new(1.0, 0.0, 0.0), 0.5);
+        let green = Material::new_metallic(Vec3::new(0.0, 1.0, 0.0), 0.1);
+        let meshes = [
+            quad(Vec3::new(0.0, 0.0, 0.0), red),
+            quad(Vec3::new(10.0, 0.0, 0.0), green),
+        ];
+        let glass = Material::new_dielectric(Vec3::new(1.0, 1.0, 1.0), 0.0);
+        let spheres = [Sphere::new(Vec3::new(0.0, 5.0, 0.0), 2.0, glass)];
+
+        let geometry = build_geometry(&meshes, &spheres);
+
+        assert_eq!(geometry.primitives.len(), 5);
+        assert_eq!(geometry.materials.len(), 3);
+        assert_eq!(geometry.materials[0], material_to_gpu(&red));
+        assert_eq!(geometry.materials[1].params[2], 1.0, "metallic tag");
+        assert_eq!(geometry.materials[2].params[2], 2.0, "dielectric tag");
+
+        let count = |kind, material| {
+            geometry
+                .primitives
+                .iter()
+                .filter(|p| p.kind == kind && p.material == material)
+                .count()
+        };
+        assert_eq!(count(PRIMITIVE_TRIANGLE, 0), 2);
+        assert_eq!(count(PRIMITIVE_TRIANGLE, 1), 2);
+        assert_eq!(count(PRIMITIVE_SPHERE, 2), 1);
+
+        let sphere = geometry
+            .primitives
+            .iter()
+            .find(|p| p.kind == PRIMITIVE_SPHERE)
+            .unwrap();
+        assert_eq!(sphere.p0, [0.0, 5.0, 0.0]);
+        assert_eq!(sphere.p1[0], 2.0);
+    }
+
+    /// The root bounds enclose everything, and the leaves partition the primitives.
+    #[test]
+    fn bvh_is_global_and_covers_every_primitive() {
+        let material = Material::new(Vec3::new(1.0, 1.0, 1.0), 0.5);
+        let meshes: Vec<Mesh> = (0..6)
+            .map(|i| quad(Vec3::new(i as f64 * 3.0, 0.0, 0.0), material))
+            .collect();
+        let spheres: Vec<Sphere> = (0..4)
+            .map(|i| Sphere::new(Vec3::new(i as f64 * 3.0, 4.0, 0.0), 1.0, material))
+            .collect();
+
+        let geometry = build_geometry(&meshes, &spheres);
+        assert_eq!(geometry.primitives.len(), 12 + 4);
+
+        let mut covered = vec![0; geometry.primitives.len()];
+        for node in geometry.bvh_nodes.iter().filter(|n| n.prim_count > 0) {
+            for i in node.left_first..node.left_first + node.prim_count {
+                covered[i as usize] += 1;
+            }
+        }
+        assert!(
+            covered.iter().all(|&c| c == 1),
+            "each primitive in one leaf"
+        );
+
+        let root = &geometry.bvh_nodes[0];
+        for p in &geometry.primitives {
+            let (lo, hi) = match p.kind {
+                PRIMITIVE_SPHERE => {
+                    let r = p.p1[0];
+                    (
+                        [p.p0[0] - r, p.p0[1] - r, p.p0[2] - r],
+                        [p.p0[0] + r, p.p0[1] + r, p.p0[2] + r],
+                    )
+                }
+                _ => {
+                    let axis = |a: usize| {
+                        let v = [p.p0[a], p.p1[a], p.p2[a]];
+                        (
+                            v.iter().cloned().fold(f32::INFINITY, f32::min),
+                            v.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+                        )
+                    };
+                    (
+                        [axis(0).0, axis(1).0, axis(2).0],
+                        [axis(0).1, axis(1).1, axis(2).1],
+                    )
+                }
+            };
+            for a in 0..3 {
+                assert!(root.bounds_min[a] <= lo[a] && root.bounds_max[a] >= hi[a]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_scene_has_no_bvh() {
+        let geometry = build_geometry(&[], &[]);
+        assert!(geometry.primitives.is_empty() && geometry.bvh_nodes.is_empty());
+    }
 }

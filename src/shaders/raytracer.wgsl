@@ -1,5 +1,5 @@
 struct SceneUniform {
-    resolution: vec4<u32>, // x: width, y: height, z: triangle count, w: sphere count
+    resolution: vec4<u32>, // x: width, y: height, z: primitive count, w: unused
     camera_position: vec4<f32>,
     lower_left_corner: vec4<f32>,
     horizontal: vec4<f32>,
@@ -7,25 +7,30 @@ struct SceneUniform {
     light_direction: vec4<f32>, // xyz: direction, w: strength
     light_color: vec4<f32>,
     ambient_color: vec4<f32>,
-    mesh_color: vec4<f32>,
-    mesh_material: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
     render_config: vec4<u32>,
     accel_info: vec4<u32>,
 };
 
-struct Triangle {
-    v0: vec4<f32>,
-    v1: vec4<f32>,
-    v2: vec4<f32>,
+// One BVH primitive: a triangle or a sphere (must match `GpuPrimitive` in gpu_scene.rs).
+// - Triangle: p0, p1, p2 are the vertices and n0..n2 the vertex normals.
+// - Sphere: p0 is the center and p1.x the radius.
+struct Primitive {
+    p0: vec3<f32>,
+    kind: u32,
+    p1: vec3<f32>,
+    material: u32, // index into `materials`
+    p2: vec3<f32>,
+    _padding: u32,
     n0: vec4<f32>,
     n1: vec4<f32>,
     n2: vec4<f32>,
 };
 
-struct Sphere {
-    center_radius: vec4<f32>, // xyz: center, w: radius
-    color: vec4<f32>,          // xyz: color, w: unused
-    material: vec4<f32>,       // x: roughness, y: metallic, z: material_type, w: unused
+const PRIMITIVE_SPHERE: u32 = 1u;
+
+struct Material {
+    color: vec4<f32>,  // xyz: color, w: unused
+    params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: unused
 };
 
 struct BvhNode {
@@ -53,10 +58,10 @@ const PI: f32 = 3.141592653589793;
 var<uniform> scene: SceneUniform;
 
 @group(0) @binding(1)
-var<storage, read> triangles: array<Triangle>;
+var<storage, read> primitives: array<Primitive>;
 
 @group(0) @binding(2)
-var<storage, read> spheres: array<Sphere>;
+var<storage, read> materials: array<Material>;
 
 @group(0) @binding(3)
 var<storage, read_write> image: array<vec4<f32>>;
@@ -149,7 +154,7 @@ fn cosine_sample_hemisphere(normal: vec3<f32>, seed: vec3<u32>) -> vec3<f32> {
     return normalize(tangent * x + bitangent * y + normal * z);
 }
 
-// Material type tags (must match gpu_scene.rs / sphere_to_gpu): 0 diffuse,
+// Material type tags (must match material_to_gpu in gpu_scene.rs): 0 diffuse,
 // 1 metallic, 2 dielectric (glass).
 const MATERIAL_DIELECTRIC: f32 = 1.5; // threshold: material_type > this == glass
 const GLASS_IOR: f32 = 1.5;
@@ -251,16 +256,13 @@ fn sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
     return env_color.rgb * environment_strength;
 }
 
-fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, tri: Triangle) -> HitInfo {
+fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
     var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
 
-    let v0 = tri.v0.xyz;
-    let v1 = tri.v1.xyz;
-    let v2 = tri.v2.xyz;
-
-    let edge1 = v1 - v0;
-    let edge2 = v2 - v0;
+    let v0 = prim.p0;
+    let edge1 = prim.p1 - v0;
+    let edge2 = prim.p2 - v0;
     let h = cross(dir, edge2);
     let a = dot(edge1, h);
 
@@ -288,24 +290,25 @@ fn intersect_triangle(origin: vec3<f32>, dir: vec3<f32>, tri: Triangle) -> HitIn
     if (t > 1e-4) {
         info.dist = t;
         let w = 1.0 - u - v;
-        let interpolated = tri.n0.xyz * w + tri.n1.xyz * u + tri.n2.xyz * v;
+        let interpolated = prim.n0.xyz * w + prim.n1.xyz * u + prim.n2.xyz * v;
         info.normal = normalize(interpolated);
-        info.color = scene.mesh_color.xyz;
         info.hit = true;
-        info.roughness = scene.mesh_material.x;
-        info.metallic = scene.mesh_material.y;
-        info.material_type = scene.mesh_material.z;
+        let mat = materials[prim.material];
+        info.color = mat.color.xyz;
+        info.roughness = mat.params.x;
+        info.metallic = mat.params.y;
+        info.material_type = mat.params.z;
     }
 
     return info;
 }
 
-fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, sph: Sphere) -> HitInfo {
+fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
     pixel_metrics.isect_checks = pixel_metrics.isect_checks + 1u;
     var info = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
 
-    let center = sph.center_radius.xyz;
-    let radius = sph.center_radius.w;
+    let center = prim.p0;
+    let radius = prim.p1.x;
     let oc = origin - center;
     let a = dot(dir, dir);
     let half_b = dot(oc, dir);
@@ -327,14 +330,22 @@ fn intersect_sphere(origin: vec3<f32>, dir: vec3<f32>, sph: Sphere) -> HitInfo {
         let hit_pos = origin + dir * t;
         info.dist = t;
         info.normal = normalize(hit_pos - center);
-        info.color = sph.color.xyz;
         info.hit = true;
-        info.roughness = sph.material.x;
-        info.metallic = sph.material.y;
-        info.material_type = sph.material.z;
+        let mat = materials[prim.material];
+        info.color = mat.color.xyz;
+        info.roughness = mat.params.x;
+        info.metallic = mat.params.y;
+        info.material_type = mat.params.z;
     }
 
     return info;
+}
+
+fn intersect_primitive(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> HitInfo {
+    if (prim.kind == PRIMITIVE_SPHERE) {
+        return intersect_sphere(origin, dir, prim);
+    }
+    return intersect_triangle(origin, dir, prim);
 }
 
 fn make_safe_dir(dir: vec3<f32>) -> vec3<f32> {
@@ -359,17 +370,17 @@ fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f
     return LARGE_DISTANCE;
 }
 
-fn traverse_triangles(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
+fn trace_ray_bvh(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
-    let triangle_count = scene.resolution.z;
-    if (triangle_count == 0u) {
+    let primitive_count = scene.resolution.z;
+    if (primitive_count == 0u) {
         return closest_hit;
     }
 
     let node_count = scene.accel_info.x;
     if (node_count == 0u) {
-        for (var i: u32 = 0u; i < triangle_count; i = i + 1u) {
-            let hit = intersect_triangle(origin, dir, triangles[i]);
+        for (var i: u32 = 0u; i < primitive_count; i = i + 1u) {
+            let hit = intersect_primitive(origin, dir, primitives[i]);
             if (hit.hit && hit.dist < closest_hit.dist) {
                 closest_hit = hit;
             }
@@ -404,10 +415,10 @@ fn traverse_triangles(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
             let start = node.left_first;
             let end = start + node.prim_count;
             for (var i = start; i < end; i = i + 1u) {
-                if (i >= triangle_count) {
+                if (i >= primitive_count) {
                     break;
                 }
-                let hit = intersect_triangle(origin, dir, triangles[i]);
+                let hit = intersect_primitive(origin, dir, primitives[i]);
                 if (hit.hit && hit.dist < closest_hit.dist) {
                     closest_hit = hit;
                 }
@@ -455,21 +466,8 @@ fn traverse_triangles(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
 
 fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     pixel_metrics.ray_traversals = pixel_metrics.ray_traversals + 1u;
-    var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0);
-
-    let triangle_hit = traverse_triangles(origin, dir);
-    if (triangle_hit.hit) {
-        closest_hit = triangle_hit;
-    }
-
-    for (var i: u32 = 0u; i < scene.resolution.w; i = i + 1u) {
-        let hit = intersect_sphere(origin, dir, spheres[i]);
-        if (hit.hit && hit.dist < closest_hit.dist) {
-            closest_hit = hit;
-        }
-    }
-
-    return closest_hit;
+    // One BVH covers every mesh triangle and every sphere.
+    return trace_ray_bvh(origin, dir);
 }
 
 // Clamp the luminance of an indirect contribution to suppress fireflies: rare

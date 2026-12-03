@@ -5,7 +5,7 @@ use crate::vec3::Vec3;
 pub enum MaterialType {
     Diffuse = 0,
     Metallic = 1,
-    Dielectric = 2, // For future glass/transparent materials
+    Dielectric = 2,
 }
 
 #[allow(dead_code)]

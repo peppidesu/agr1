@@ -15,10 +15,12 @@ use web_time::Instant;
 // WASM support
 use rust_raytracer::gpu_scene::*;
 use rust_raytracer::heatmap::HeatmapMetric;
+use rust_raytracer::material::Material;
 use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::{
-    self, DefaultScene, GpuSceneData, METALLIC_THRESHOLD, Raytracer, RenderMode, RenderSettings,
+    self, DefaultScene, GpuSceneData, Raytracer, RenderMode, RenderSettings,
 };
+use rust_raytracer::sphere::Sphere;
 use rust_raytracer::vec3::Vec3;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -29,7 +31,7 @@ const DEFAULT_ENV_MAP: &str = "data/rogland_sunset_4k.exr";
 const MAX_ENV_DIM: u32 = 2048;
 
 // UI Scene editing state
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SceneObject {
     name: String,
     position: [f32; 3],
@@ -66,6 +68,9 @@ struct UIState {
 
     // Scene objects
     objects: Vec<SceneObject>,
+    // The objects the GPU geometry was last built from, to skip BVH rebuilds when
+    // nothing that affects it changed
+    applied_objects: Vec<SceneObject>,
 
     // Add object dialog
     show_add_object_dialog: bool,
@@ -344,7 +349,7 @@ impl State {
         let scene = DefaultScene::new(width, height, original_bunny);
         let scene_data = GpuSceneData::new(&scene, width, height, render_settings);
         log::info!(
-            "GPU data: {} triangles, {} BVH nodes",
+            "GPU data: {} primitives, {} BVH nodes",
             scene_data.uniform.resolution[2],
             scene_data.uniform.accel_info[0]
         );
@@ -352,9 +357,13 @@ impl State {
         let DefaultScene {
             camera,
             original_bunny,
-            bunny,
+            meshes,
             ..
         } = scene;
+        let bunny = meshes
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("default scene has no mesh"))?;
 
         // Create WGPU instance
         let instance = wgpu::Instance::default();
@@ -705,7 +714,7 @@ impl State {
         let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1);
 
         // Initialize UI state
-        let ui_state = UIState {
+        let mut ui_state = UIState {
             environment_maps: available_env_maps.clone(),
             selected_environment,
             environment_strength: 1.0,
@@ -721,6 +730,7 @@ impl State {
             mesh_roughness: 0.5,
             mesh_metallic: 0.0,
             last_applied_mesh_position: [0.0, -1.0, 4.0],
+            applied_objects: Vec::new(),
             objects: vec![
                 SceneObject {
                     name: "Ground Sphere".to_string(),
@@ -761,6 +771,7 @@ impl State {
             show_ui: true, // Will be adjusted on first frame based on screen size
             ui_initialized: false,
         };
+        ui_state.applied_objects = ui_state.objects.clone();
 
         let mut state = Self {
             surface,
@@ -1003,24 +1014,6 @@ impl State {
             default_ambient.z as f32,
             self.ui_state.environment_strength,
         ];
-        self.scene_uniform.mesh_color = [
-            self.ui_state.mesh_color[0],
-            self.ui_state.mesh_color[1],
-            self.ui_state.mesh_color[2],
-            1.0,
-        ];
-        let mesh_material_type = if self.ui_state.mesh_metallic > METALLIC_THRESHOLD {
-            1.0
-        } else {
-            0.0
-        };
-        self.scene_uniform.mesh_material = [
-            self.ui_state.mesh_roughness,
-            self.ui_state.mesh_metallic,
-            mesh_material_type,
-            0.0,
-        ];
-
         // Check if mesh properties have changed
         let mesh_changed = self.bunny_mesh.material.color.x != self.ui_state.mesh_color[0] as f64
             || self.bunny_mesh.material.color.y != self.ui_state.mesh_color[1] as f64
@@ -1032,80 +1025,76 @@ impl State {
                 &self.ui_state.mesh_position,
             );
 
-        // Only rebuild mesh if properties changed
-        if mesh_changed {
-            // Rebuild mesh with new transformations
-            let mut mesh = self.original_mesh.clone();
+        let objects_changed = self.ui_state.objects != self.ui_state.applied_objects;
 
-            // Update mesh material
-            mesh.material.color = Vec3::new(
-                self.ui_state.mesh_color[0] as f64,
-                self.ui_state.mesh_color[1] as f64,
-                self.ui_state.mesh_color[2] as f64,
-            );
-            mesh.material.roughness = self.ui_state.mesh_roughness as f64;
-            mesh.material.metallic = self.ui_state.mesh_metallic as f64;
+        // The meshes and spheres share one BVH, so a change to either rebuilds the lot.
+        if mesh_changed || objects_changed {
+            if mesh_changed {
+                // Rebuild mesh with new transformations
+                let mut mesh = self.original_mesh.clone();
 
-            // Apply transformations (fixed scale and rotation from initialization)
-            mesh.rotate_y(180.0);
-            mesh.transform(
-                10.0,
-                Vec3::new(
-                    self.ui_state.mesh_position[0] as f64,
-                    self.ui_state.mesh_position[1] as f64,
-                    self.ui_state.mesh_position[2] as f64,
-                ),
-            );
+                mesh.material = Material::new_mixed(
+                    Vec3::new(
+                        self.ui_state.mesh_color[0] as f64,
+                        self.ui_state.mesh_color[1] as f64,
+                        self.ui_state.mesh_color[2] as f64,
+                    ),
+                    self.ui_state.mesh_roughness as f64,
+                    self.ui_state.mesh_metallic as f64,
+                );
 
-            // Rebuild triangle and BVH buffers
-            let (triangles, bvh_nodes) = mesh_to_gpu_data(&mesh);
-            self.raytracer
-                .set_mesh(&self.device, &triangles, &bvh_nodes);
+                // Apply transformations (fixed scale and rotation from initialization)
+                mesh.rotate_y(180.0);
+                mesh.transform(
+                    10.0,
+                    Vec3::new(
+                        self.ui_state.mesh_position[0] as f64,
+                        self.ui_state.mesh_position[1] as f64,
+                        self.ui_state.mesh_position[2] as f64,
+                    ),
+                );
+                self.bunny_mesh = mesh;
+                self.ui_state.last_applied_mesh_position = self.ui_state.mesh_position;
+            }
 
-            // Update triangle and BVH counts
-            self.scene_uniform.resolution[2] = triangles.len() as u32; // triangle count
-            self.scene_uniform.accel_info[0] = bvh_nodes.len() as u32; // BVH node count
-            self.bunny_mesh = mesh;
+            let spheres: Vec<Sphere> = self
+                .ui_state
+                .objects
+                .iter()
+                .filter(|obj| obj.enabled)
+                .map(|obj| {
+                    let color = Vec3::new(
+                        obj.color[0] as f64,
+                        obj.color[1] as f64,
+                        obj.color[2] as f64,
+                    );
+                    let material = if obj.glass {
+                        Material::new_dielectric(color, obj.roughness as f64)
+                    } else {
+                        Material::new_mixed(color, obj.roughness as f64, obj.metallic as f64)
+                    };
+                    Sphere::new(
+                        Vec3::new(
+                            obj.position[0] as f64,
+                            obj.position[1] as f64,
+                            obj.position[2] as f64,
+                        ),
+                        obj.radius as f64,
+                        material,
+                    )
+                })
+                .collect();
 
-            // Update tracking of last applied position
-            self.ui_state.last_applied_mesh_position = self.ui_state.mesh_position;
+            let geometry = build_geometry(std::slice::from_ref(&self.bunny_mesh), &spheres);
+            self.raytracer.set_geometry(&self.device, &geometry);
+            self.scene_uniform.resolution[2] = geometry.primitives.len() as u32;
+            self.scene_uniform.accel_info[0] = geometry.bvh_nodes.len() as u32;
+            self.ui_state.applied_objects = self.ui_state.objects.clone();
         }
 
         self.scene_uniform.render_config[0] = self.ui_state.samples_per_pixel;
         self.scene_uniform.render_config[1] = self.ui_state.max_bounces;
         self.scene_uniform.render_config[3] = self.accumulated_frames; // Frame seed for temporal variation
-
-        // Rebuild sphere buffer
-        let spheres: Vec<GpuSphere> = self
-            .ui_state
-            .objects
-            .iter()
-            .filter(|obj| obj.enabled)
-            .map(|obj| {
-                // 0.0 = diffuse, 1.0 = metallic, 2.0 = dielectric (glass)
-                let material_type = if obj.glass {
-                    2.0
-                } else if obj.metallic > 0.5 {
-                    1.0
-                } else {
-                    0.0
-                };
-                GpuSphere {
-                    center_radius: [
-                        obj.position[0],
-                        obj.position[1],
-                        obj.position[2],
-                        obj.radius,
-                    ],
-                    color: [obj.color[0], obj.color[1], obj.color[2], 1.0],
-                    material: [obj.roughness, obj.metallic, material_type, 0.0],
-                }
-            })
-            .collect();
-
-        self.scene_uniform.resolution[3] = spheres.len() as u32;
-
-        self.raytracer.set_spheres(&self.device, &spheres);
 
         // Upload uniform buffer
         self.raytracer

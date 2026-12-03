@@ -46,8 +46,9 @@ Rust Host Code (gpu_raytracer.rs, live_raytracer.rs)
     ↓ (uploads scene data)
 GPU Buffers
     ├── SceneUniform (camera, lights, config)
-    ├── Triangle Buffer (mesh geometry)
-    └── Sphere Buffer (sphere geometry)
+    ├── Primitive Buffer (triangles of every mesh + spheres, in BVH leaf order)
+    ├── BVH Buffer (one global BVH over all primitives)
+    └── Material Buffer (one entry per mesh / sphere)
     ↓ (compute shader)
 WGSL Shader (raytracer.wgsl)
     ├── Ray generation
@@ -70,11 +71,10 @@ Provides utilities for converting Rust scene data to GPU-compatible formats:
 
 ```rust
 pub struct SceneUniform { /* GPU-compatible scene data */ }
-pub struct GpuTriangle { /* GPU-compatible triangle */ }
-pub struct GpuSphere { /* GPU-compatible sphere */ }
+pub struct GpuPrimitive { /* a triangle or a sphere */ }
+pub struct GpuMaterial { /* color + roughness/metallic/type */ }
 
-pub fn mesh_to_gpu_triangles(mesh: &Mesh) -> Vec<GpuTriangle>
-pub fn sphere_to_gpu(sphere: &Sphere) -> GpuSphere
+pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry
 pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3)
 ```
 

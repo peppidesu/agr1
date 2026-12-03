@@ -7,23 +7,18 @@
 use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
-use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
-use crate::heatmap::{HeatmapMetric, HeatmapPass};
 use crate::gpu_scene::{
-    GpuBvhNode, GpuSphere, GpuTriangle, PixelMetrics, SceneUniform, camera_frame, mesh_to_gpu_data,
-    sphere_to_gpu, vec3_to_array,
+    GpuGeometry, PixelMetrics, SceneUniform, build_geometry, camera_frame, vec3_to_array,
 };
+use crate::heatmap::{HeatmapMetric, HeatmapPass};
 use crate::material::Material;
 use crate::mesh::Mesh;
 use crate::sphere::Sphere;
 use crate::texture::Texture;
 use crate::vec3::Vec3;
-
-/// Materials with `metallic` above this are treated as metals by the shader.
-pub const METALLIC_THRESHOLD: f32 = 0.5;
 
 /// Source of the path tracing compute shader.
 pub const RAYTRACER_SHADER: &str = concat!(
@@ -38,12 +33,13 @@ pub const NORMALS_SHADER: &str = include_str!("shaders/raytracer_normals.wgsl");
 // ---------------------------------------------------------------------------
 
 /// The default demo scene: the bunny, a floor sphere, a metal sphere and a glass sphere.
+/// Any number of meshes and spheres work; they all end up in one BVH.
 pub struct DefaultScene {
     pub camera: Camera,
     /// The bunny as loaded, before rotation and scaling (the live UI re-derives from it).
     pub original_bunny: Mesh,
-    /// The bunny rotated, scaled and placed in the scene.
-    pub bunny: Mesh,
+    /// Every mesh in the scene, already placed (here: just the bunny, rotated and scaled).
+    pub meshes: Vec<Mesh>,
     pub spheres: Vec<Sphere>,
 }
 
@@ -90,7 +86,7 @@ impl DefaultScene {
         DefaultScene {
             camera,
             original_bunny,
-            bunny,
+            meshes: vec![bunny],
             spheres: vec![floor, metal, glass],
         }
     }
@@ -104,37 +100,16 @@ pub struct RenderSettings {
 }
 
 /// A scene packed for the GPU: the uniform block plus the storage buffer contents.
-/// Storage arrays are never empty (a zeroed element is added) because WGSL
-/// cannot bind zero-sized buffers; the counts in `uniform` stay accurate.
+/// Storage arrays may be empty here; [`storage_buffer`] pads them because WGSL cannot
+/// bind zero-sized buffers. The counts in `uniform` stay accurate.
 pub struct GpuSceneData {
     pub uniform: SceneUniform,
-    pub triangles: Vec<GpuTriangle>,
-    pub bvh_nodes: Vec<GpuBvhNode>,
-    pub spheres: Vec<GpuSphere>,
+    pub geometry: GpuGeometry,
 }
 
 impl GpuSceneData {
     pub fn new(scene: &DefaultScene, width: u32, height: u32, settings: RenderSettings) -> Self {
-        let (mut triangles, mut bvh_nodes) = mesh_to_gpu_data(&scene.bunny);
-        let triangle_count = triangles.len() as u32;
-        let bvh_node_count = if triangle_count == 0 {
-            0
-        } else {
-            bvh_nodes.len() as u32
-        };
-        if triangles.is_empty() {
-            triangles.push(GpuTriangle::zeroed());
-        }
-        if bvh_nodes.is_empty() {
-            bvh_nodes.push(GpuBvhNode::zeroed());
-        }
-
-        let mut spheres: Vec<GpuSphere> = scene.spheres.iter().map(sphere_to_gpu).collect();
-        let sphere_count = spheres.len() as u32;
-        if spheres.is_empty() {
-            spheres.push(GpuSphere::zeroed());
-        }
-
+        let geometry = build_geometry(&scene.meshes, &scene.spheres);
         let (lower_left_corner, horizontal, vertical) = camera_frame(&scene.camera);
 
         let directional_dir = Vec3::new(3.0, -3.0, 3.0).normalize();
@@ -142,15 +117,8 @@ impl GpuSceneData {
         let directional_color = Vec3::new(1.0, 1.0, 1.0);
         let ambient_color = Vec3::new(0.1, 0.1, 0.1) * 0.2;
 
-        let mesh_material = &scene.bunny.material;
-        let mesh_material_type = if mesh_material.metallic as f32 > METALLIC_THRESHOLD {
-            1.0
-        } else {
-            0.0
-        };
-
         let uniform = SceneUniform {
-            resolution: [width, height, triangle_count, sphere_count],
+            resolution: [width, height, geometry.primitives.len() as u32, 0],
             camera_position: vec3_to_array(scene.camera.position, 0.0),
             lower_left_corner: vec3_to_array(lower_left_corner, 0.0),
             horizontal: vec3_to_array(horizontal, 0.0),
@@ -158,28 +126,16 @@ impl GpuSceneData {
             light_direction: vec3_to_array(directional_dir, directional_strength as f32),
             light_color: vec3_to_array(directional_color, 0.0),
             ambient_color: vec3_to_array(ambient_color, 1.0), // w: environment_strength
-            mesh_color: vec3_to_array(mesh_material.color, 1.0),
-            mesh_material: [
-                mesh_material.roughness as f32,
-                mesh_material.metallic as f32,
-                mesh_material_type,
-                0.0,
-            ],
             render_config: [
                 settings.samples_per_pixel,
                 settings.max_bounces,
                 padded_width(width),
                 0,
             ],
-            accel_info: [bvh_node_count, 0, 0, 0],
+            accel_info: [geometry.bvh_nodes.len() as u32, 0, 0, 0],
         };
 
-        GpuSceneData {
-            uniform,
-            triangles,
-            bvh_nodes,
-            spheres,
-        }
+        GpuSceneData { uniform, geometry }
     }
 }
 
@@ -328,8 +284,8 @@ fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 // Compute bind group and pipeline
 // ---------------------------------------------------------------------------
 
-/// Read-write and read-only storage buffers the compute shader binds: triangles, spheres,
-/// image, BVH and metrics. `Limits::downlevel_defaults()` only allows 4 per stage, so
+/// Read-write and read-only storage buffers the compute shader binds: primitives,
+/// materials, image, BVH and metrics. `Limits::downlevel_defaults()` only allows 4 per stage, so
 /// devices created with it need [`with_required_limits`].
 pub const COMPUTE_STORAGE_BUFFERS: u32 = 5;
 
@@ -395,8 +351,8 @@ pub async fn request_device(
 /// Everything bound to the raytracing compute shader (`@group(0)`).
 struct ComputeBindings<'a> {
     pub uniform: &'a wgpu::Buffer,
-    pub triangles: &'a wgpu::Buffer,
-    pub spheres: &'a wgpu::Buffer,
+    pub primitives: &'a wgpu::Buffer,
+    pub materials: &'a wgpu::Buffer,
     pub image: &'a wgpu::Buffer,
     pub bvh: &'a wgpu::Buffer,
     pub environment_view: &'a wgpu::TextureView,
@@ -424,8 +380,8 @@ fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
         label: Some("raytracer-bind-layout"),
         entries: &[
             buffer(0, wgpu::BufferBindingType::Uniform), // scene uniform
-            buffer(1, read_only),                        // triangles
-            buffer(2, read_only),                        // spheres
+            buffer(1, read_only),                        // primitives (triangles and spheres)
+            buffer(2, read_only),                        // materials
             buffer(3, read_write),                       // image output
             buffer(4, read_only),                        // BVH nodes
             wgpu::BindGroupLayoutEntry {
@@ -462,8 +418,8 @@ fn create_compute_bind_group(
         layout,
         entries: &[
             entry(0, bindings.uniform.as_entire_binding()),
-            entry(1, bindings.triangles.as_entire_binding()),
-            entry(2, bindings.spheres.as_entire_binding()),
+            entry(1, bindings.primitives.as_entire_binding()),
+            entry(2, bindings.materials.as_entire_binding()),
             entry(3, bindings.image.as_entire_binding()),
             entry(4, bindings.bvh.as_entire_binding()),
             entry(
@@ -525,9 +481,9 @@ pub enum RenderMode {
 /// group internally.
 pub struct Raytracer {
     uniform: wgpu::Buffer,
-    triangles: wgpu::Buffer,
+    primitives: wgpu::Buffer,
     bvh: wgpu::Buffer,
-    spheres: wgpu::Buffer,
+    materials: wgpu::Buffer,
     output: OutputBuffers,
     heatmap: HeatmapPass,
     environment_texture: wgpu::Texture,
@@ -575,16 +531,16 @@ impl Raytracer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let triangles = storage_buffer(device, "triangle-buffer", &scene.triangles);
-        let bvh = storage_buffer(device, "bvh-buffer", &scene.bvh_nodes);
-        let spheres = storage_buffer(device, "sphere-buffer", &scene.spheres);
+        let primitives = storage_buffer(device, "primitive-buffer", &scene.geometry.primitives);
+        let bvh = storage_buffer(device, "bvh-buffer", &scene.geometry.bvh_nodes);
+        let materials = storage_buffer(device, "material-buffer", &scene.geometry.materials);
         let environment_sampler = create_environment_sampler(device);
         let bind_group = Self::create_bind_group(
             device,
             &bind_group_layout,
             &uniform,
-            &triangles,
-            &spheres,
+            &primitives,
+            &materials,
             &bvh,
             &output,
             &environment_texture,
@@ -593,9 +549,9 @@ impl Raytracer {
 
         Raytracer {
             uniform,
-            triangles,
+            primitives,
             bvh,
-            spheres,
+            materials,
             output,
             heatmap,
             environment_texture,
@@ -614,8 +570,8 @@ impl Raytracer {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniform: &wgpu::Buffer,
-        triangles: &wgpu::Buffer,
-        spheres: &wgpu::Buffer,
+        primitives: &wgpu::Buffer,
+        materials: &wgpu::Buffer,
         bvh: &wgpu::Buffer,
         output: &OutputBuffers,
         environment_texture: &wgpu::Texture,
@@ -628,8 +584,8 @@ impl Raytracer {
             layout,
             &ComputeBindings {
                 uniform,
-                triangles,
-                spheres,
+                primitives,
+                materials,
                 image: &output.image,
                 bvh,
                 environment_view: &environment_view,
@@ -644,8 +600,8 @@ impl Raytracer {
             device,
             &self.bind_group_layout,
             &self.uniform,
-            &self.triangles,
-            &self.spheres,
+            &self.primitives,
+            &self.materials,
             &self.bvh,
             &self.output,
             &self.environment_texture,
@@ -658,21 +614,12 @@ impl Raytracer {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniform));
     }
 
-    /// Replaces the mesh triangles and their BVH. Update the counts in the uniform too.
-    pub fn set_mesh(
-        &mut self,
-        device: &wgpu::Device,
-        triangles: &[GpuTriangle],
-        bvh_nodes: &[GpuBvhNode],
-    ) {
-        self.triangles = storage_buffer(device, "triangle-buffer", triangles);
-        self.bvh = storage_buffer(device, "bvh-buffer", bvh_nodes);
-        self.rebuild_bind_group(device);
-    }
-
-    /// Replaces the spheres. Update the count in the uniform too.
-    pub fn set_spheres(&mut self, device: &wgpu::Device, spheres: &[GpuSphere]) {
-        self.spheres = storage_buffer(device, "sphere-buffer", spheres);
+    /// Replaces all geometry (meshes and spheres, the BVH over them, the materials).
+    /// Update the primitive and BVH node counts in the uniform too.
+    pub fn set_geometry(&mut self, device: &wgpu::Device, geometry: &GpuGeometry) {
+        self.primitives = storage_buffer(device, "primitive-buffer", &geometry.primitives);
+        self.bvh = storage_buffer(device, "bvh-buffer", &geometry.bvh_nodes);
+        self.materials = storage_buffer(device, "material-buffer", &geometry.materials);
         self.rebuild_bind_group(device);
     }
 
