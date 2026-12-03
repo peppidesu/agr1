@@ -2,14 +2,13 @@
 
 ## Overview
 
-This project contains both **CPU** and **GPU** implementations of a path tracer. While they share scene data structures, they have separate rendering implementations.
+This project is a GPU path tracer with an offline and a live (interactive) front end. Both share the scene setup and GPU code in `raytracer_core.rs`.
 
 ## Project Structure
 
 ```
 src/
 ├── lib.rs              # Library exports
-├── main.rs             # CPU raytracer entry point
 ├── bin/
 │   ├── gpu_raytracer.rs      # GPU raytracer (offline)
 │   └── live_raytracer.rs     # GPU raytracer (interactive)
@@ -17,51 +16,19 @@ src/
 │   ├── raytracer.wgsl        # GPU raytracing compute shader
 │   ├── raytracer_normals.wgsl # GPU normals visualization
 │   └── display.wgsl          # Display shader
-├── Core Modules (shared between CPU and GPU)
+├── Core Modules
 ├── camera.rs           # Camera setup
 ├── material.rs         # Material properties
 ├── mesh.rs             # Triangle mesh loading
 ├── sphere.rs           # Sphere primitive
 ├── vec3.rs             # 3D vector math
-├── ray.rs              # Ray data structure
-├── hittable.rs         # Intersection trait
-├── aabb.rs             # Bounding boxes
 │
-├── CPU-Specific Modules
-├── scene.rs            # CPU scene management & rendering
-├── lights.rs           # CPU lighting computation
-│
-└── GPU-Specific Modules
-    └── gpu_scene.rs    # GPU scene setup utilities
+├── gpu_scene.rs        # GPU scene setup utilities
+├── raytracer_core.rs   # GPU setup shared by both renderers
+└── heatmap.rs          # Per-pixel metrics heatmap
 ```
 
 ## Architecture Patterns
-
-### CPU Raytracer (src/scene.rs + src/lights.rs)
-
-**Design Pattern**: Modular object-oriented with trait-based polymorphism
-
-**Key Features**:
-- `Scene` struct manages camera, objects, and lights
-- `Light` enum with variants: Point, Directional, Ambient
-- Each light type implements `compute()` method for lighting calculation
-- `Hittable` trait allows polymorphic objects (spheres, meshes)
-- Recursive ray tracing with depth limits
-
-**Lighting Model** (src/lights.rs):
-```rust
-pub fn compute_contribution(hit: &HitRecord, objects: &[Box<dyn Hittable>]) -> Vec3
-```
-- Separated lighting logic from scene traversal
-- Each light type has its own `compute()` implementation
-- Shadow rays test occlusion for each light
-- Uses Lambertian diffuse shading
-
-**Benefits**:
-- ✅ Easy to add new light types
-- ✅ Testable lighting code
-- ✅ Clear separation of concerns
-- ✅ Maintainable and readable
 
 ### GPU Raytracer (src/shaders/raytracer.wgsl)
 
@@ -96,7 +63,6 @@ Output Buffer → Display
 - ✅ Real-time capable (interactive mode)
 - ❌ Lighting logic duplicated in WGSL
 - ❌ Harder to extend (requires shader changes)
-- ❌ Can't use Rust's `Light` trait polymorphism
 
 ### Shared Module: gpu_scene.rs
 
@@ -119,34 +85,7 @@ pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3)
 
 ## Lighting Implementation
 
-### CPU (src/lights.rs)
-
-```rust
-// Each light type implements compute()
-impl PointLight {
-    pub fn compute(&self, hit: &HitRecord, objects: &[Box<dyn Hittable>]) -> Vec3 {
-        // Shadow ray testing
-        // Distance-based attenuation
-        // Lambertian diffuse
-    }
-}
-
-impl DirectionalLight {
-    pub fn compute(&self, hit: &HitRecord, objects: &[Box<dyn Hittable>]) -> Vec3 {
-        // Shadow ray testing
-        // Constant intensity
-        // Lambertian diffuse
-    }
-}
-
-impl AmbientLight {
-    pub fn compute(&self, _hit: &HitRecord, _objects: &[Box<dyn Hittable>]) -> Vec3 {
-        // Simple ambient term (no shadow testing)
-    }
-}
-```
-
-### GPU (src/shaders/raytracer.wgsl)
+### src/shaders/raytracer.wgsl
 
 ```wgsl
 // Fixed lighting model in shader
@@ -167,28 +106,7 @@ fn compute_lighting(hit: HitInfo, normal: vec3<f32>) -> vec3<f32> {
 }
 ```
 
-## Why Two Implementations?
-
-1. **CPU Raytracer**:
-   - Educational and flexible
-   - Easy to debug and extend
-   - Supports complex lighting models
-   - Good for final high-quality renders
-
-2. **GPU Raytracer**:
-   - Production-ready performance
-   - Interactive real-time rendering
-   - Fixed but fast lighting
-   - Good for previews and iteration
-
 ## Future Improvements
-
-### Unify Lighting
-Currently lighting logic is duplicated between CPU (Rust) and GPU (WGSL). Options:
-
-1. **Code generation**: Generate WGSL from Rust lighting code
-2. **Shader includes**: Template WGSL with lighting modules
-3. **Accept duplication**: Keep optimized versions for each platform
 
 ### Add More Light Types
 - Area lights (soft shadows)
@@ -201,16 +119,12 @@ Currently lighting logic is duplicated between CPU (Rust) and GPU (WGSL). Option
 - PBR (Physically Based Rendering) model
 
 ### Acceleration
-- CPU: BVH (Bounding Volume Hierarchy) for meshes
 - GPU: Already uses some spatial optimization
 
 ## Testing
 
 ```bash
-# CPU raytracer (slow, high quality)
-cargo run --release > output.ppm
-
-# GPU raytracer (fast, good quality)
+# Offline GPU raytracer
 cargo run --bin gpu_raytracer --release > output.ppm
 
 # Interactive GPU raytracer (real-time)
@@ -219,8 +133,5 @@ cargo run --bin live_raytracer --release
 
 ## Key Takeaways
 
-✅ **Modular Design**: Lighting separated from scene traversal
-✅ **Platform Optimized**: Different implementations for CPU vs GPU
-✅ **Shared Infrastructure**: Common scene data and utilities
-✅ **Extensible**: Easy to add new primitives and lights (CPU-side)
+✅ **Shared Infrastructure**: Common scene data and utilities for both renderers
 ✅ **Performance**: GPU version suitable for interactive use

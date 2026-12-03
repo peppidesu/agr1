@@ -1,4 +1,3 @@
-use crate::ray::Ray;
 use crate::vec3::Vec3;
 
 pub struct Camera {
@@ -27,27 +26,6 @@ impl Camera {
             width,
             height,
         }
-    }
-}
-
-impl Camera {
-    pub fn get_ray(&self, u: f64, v: f64) -> Ray {
-        let aspect_ratio = self.width / self.height;
-        let theta = self.fov.to_radians();
-        let half_height = (theta / 2.0).tan();
-        let half_width = aspect_ratio * half_height;
-
-        let w = (-self.look_direction).normalize();
-        let u_vec = self.up.cross(&w).normalize();
-        let v_vec = w.cross(&u_vec);
-
-        let lower_left_corner = self.position - u_vec * half_width - v_vec * half_height + w;
-        let horizontal = u_vec * (2.0 * half_width);
-        let vertical = v_vec * (2.0 * half_height);
-
-        let direction = lower_left_corner + horizontal * u + vertical * v - self.position;
-
-        Ray::new(self.position, direction)
     }
 }
 

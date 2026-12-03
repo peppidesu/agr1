@@ -1,6 +1,6 @@
 # Rust Raytracer
 
-> A high-performance path tracing renderer with CPU, GPU, and real-time interactive implementations
+> A high-performance path tracing renderer with offline and real-time interactive GPU implementations
 
 ![Example Render](doc/bunny_rotated.png)
 
@@ -19,17 +19,16 @@ Use your mouse to rotate the camera and press `SPACE` to toggle rendering modes!
 
 ## ✨ What is this?
 
-This project demonstrates three different approaches to ray tracing - a rendering technique that simulates how light behaves in the real world to create photorealistic images:
+This project demonstrates two different approaches to ray tracing - a rendering technique that simulates how light behaves in the real world to create photorealistic images:
 
-1. **🖥️ CPU Raytracer** - Traditional software rendering with full path tracing
-2. **⚡ GPU Raytracer** - Hardware-accelerated offline rendering using compute shaders
-3. **🎮 Live GPU Raytracer** - Real-time interactive raytracer you can navigate and explore
+1. **⚡ GPU Raytracer** - Hardware-accelerated offline rendering using compute shaders
+2. **🎮 Live GPU Raytracer** - Real-time interactive raytracer you can navigate and explore
 
 Whether you're learning about ray tracing, exploring Rust graphics programming, or looking for a starting point for your own renderer, this project provides working examples of multiple rendering approaches.
 
 ## 🎯 Key Features
 
-- **Multiple Rendering Backends**: Choose between CPU, offline GPU, or real-time GPU rendering
+- **Multiple Rendering Backends**: Choose between offline GPU or real-time GPU rendering
 - **Path Tracing**: Physically-based lighting with multiple light bounces for realistic illumination
 - **Mesh Support**: Load and render complex .obj models with triangle meshes
 - **HDR Environment Maps**: Support for high dynamic range .exr skyboxes
@@ -41,35 +40,9 @@ Whether you're learning about ray tracing, exploring Rust graphics programming, 
 
 ## 📦 Installation & Usage
 
-### 🖥️ CPU Raytracer (Software Rendering)
-
-The CPU version renders scenes using traditional CPU-based raytracing and outputs to a PPM image file. Best for learning how raytracing works under the hood.
-
-```bash
-# Build and run (outputs to stdout, redirect to file)
-cargo run --release > output.ppm
-
-# Or build first, then run
-cargo build --release
-./target/release/rust-raytracer > output.ppm
-```
-
-**Use this when:**
-
-- Learning raytracing fundamentals
-- Debugging rendering algorithms
-- No GPU compute support available
-
-**Features:**
-
-- Full path tracing with multiple bounces
-- Direct and indirect lighting
-- Mesh support (.obj files)
-- Sphere primitives
-
 ### ⚡ GPU Raytracer (Offline Rendering)
 
-The GPU version uses compute shaders to accelerate rendering, outputting to a PPM file. Significantly faster than CPU rendering for high-quality images.
+The GPU version uses compute shaders to accelerate rendering, outputting to a PPM file. Best for high-quality final images.
 
 ```bash
 # Build and run
@@ -83,14 +56,11 @@ cargo build --bin gpu_raytracer --release
 **Use this when:**
 
 - Rendering high-quality final images
-- Need faster rendering than CPU
 - Don't need real-time interaction
 
 **Features:**
 
 - GPU-accelerated compute shader rendering
-- Same scene quality as CPU version
-- Significantly faster rendering times (10-100x speedup)
 - Hardware-accelerated ray-triangle intersection
 
 ### 🎮 Live GPU Raytracer (Interactive Real-time)
@@ -154,7 +124,6 @@ Performance varies based on hardware and scene complexity:
 
 | Renderer | Resolution | FPS/Time | Notes |
 |----------|-----------|----------|-------|
-| CPU | 1920x1080 | ~30-60s | Single-threaded, full quality |
 | GPU Offline | 1920x1080 | ~3-5s | High-quality final render |
 | GPU Live | 800x600 | 30-60 FPS | Real-time, interactive |
 | WebGPU | 800x600 | 25-50 FPS | 15-20% slower than native |

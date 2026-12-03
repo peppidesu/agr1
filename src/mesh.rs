@@ -1,7 +1,4 @@
-use crate::aabb::AABB;
-use crate::hittable::{HitRecord, Hittable};
 use crate::material::Material;
-use crate::ray::Ray;
 use crate::vec3::Vec3;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
@@ -14,7 +11,6 @@ pub struct Mesh {
     pub normals: Vec<Vec3>,
     pub texture_coords: Vec<(f64, f64)>,
     pub material: Material,
-    pub bounding_box: AABB,
 }
 
 impl Mesh {
@@ -25,14 +21,12 @@ impl Mesh {
         texture_coords: Vec<(f64, f64)>,
         material: Material,
     ) -> Self {
-        let bounding_box = AABB::from_vertices(&vertices);
         Mesh {
             vertices,
             faces,
             normals,
             texture_coords,
             material,
-            bounding_box,
         }
     }
     fn from_obj_reader<R: BufRead>(
@@ -124,7 +118,6 @@ impl Mesh {
             *vertex = (*vertex * scale) + translation;
         }
         // Recompute bounding box after transformation
-        self.bounding_box = AABB::from_vertices(&self.vertices);
     }
 
     /// Rotate the mesh around the Y axis (vertical)
@@ -159,7 +152,6 @@ impl Mesh {
         }
 
         // Recompute bounding box after rotation
-        self.bounding_box = AABB::from_vertices(&self.vertices);
     }
     pub fn compute_normals(&mut self) {
         self.normals.clear();
@@ -192,91 +184,6 @@ impl Mesh {
                 self.normals[i] = (self.normals[i] / counts[i] as f64).normalize();
             }
         }
-    }
-}
-
-impl Hittable for Mesh {
-    fn hit(&self, ray: &Ray) -> HitRecord {
-        // Early rejection: test against bounding box first
-        if !self.bounding_box.intersect(ray) {
-            return HitRecord {
-                is_hit: false,
-                dst: f64::INFINITY,
-                hit_point: Vec3::new(0.0, 0.0, 0.0),
-                normal: Vec3::new(0.0, 0.0, 0.0),
-            };
-        }
-
-        let mut closest_hit = HitRecord {
-            is_hit: false,
-            dst: f64::INFINITY,
-            hit_point: Vec3::new(0.0, 0.0, 0.0),
-            normal: Vec3::new(0.0, 0.0, 0.0),
-        };
-        let mut closest_t = f64::INFINITY;
-
-        // Iterate through triangles (assuming faces are stored as consecutive triplets)
-        for i in (0..self.faces.len()).step_by(3) {
-            if i + 2 >= self.faces.len() {
-                break;
-            }
-
-            let v0 = self.vertices[self.faces[i]];
-            let v1 = self.vertices[self.faces[i + 1]];
-            let v2 = self.vertices[self.faces[i + 2]];
-
-            // Möller-Trumbore ray-triangle intersection algorithm
-            let edge1 = v1 - v0;
-            let edge2 = v2 - v0;
-            let h = ray.direction.cross(&edge2);
-            let a = edge1.dot(&h);
-
-            if a.abs() < 1e-8 {
-                continue; // Ray is parallel to triangle
-            }
-
-            let f = 1.0 / a;
-            let s = ray.origin - v0;
-            let u = f * s.dot(&h);
-
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-
-            let q = s.cross(&edge1);
-            let v = f * ray.direction.dot(&q);
-
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-
-            let t = f * edge2.dot(&q);
-
-            if t > 1e-8 && t < closest_t {
-                closest_t = t;
-                let hit_point = ray.at(t);
-                let i0 = self.faces[i];
-                let i1 = self.faces[i + 1];
-                let i2 = self.faces[i + 2];
-                let normal = (self.normals[i0] * (1.0 - u - v)
-                    + self.normals[i1] * u
-                    + self.normals[i2] * v)
-                    .normalize();
-
-                closest_hit = HitRecord {
-                    dst: t,
-                    hit_point,
-                    normal,
-                    is_hit: true,
-                };
-            }
-        }
-
-        closest_hit
-    }
-
-    fn get_material(&self) -> &Material {
-        &self.material
     }
 }
 

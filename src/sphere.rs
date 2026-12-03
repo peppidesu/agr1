@@ -1,6 +1,4 @@
-use crate::hittable::{HitRecord, Hittable};
 use crate::material::Material;
-use crate::ray::Ray;
 use crate::vec3::Vec3;
 
 pub struct Sphere {
@@ -16,43 +14,5 @@ impl Sphere {
             radius,
             material,
         }
-    }
-}
-
-impl Hittable for Sphere {
-    fn hit(&self, ray: &Ray) -> HitRecord {
-        let oc = ray.origin - self.center;
-        let a = ray.direction.dot(&ray.direction);
-        let b = 2.0 * ray.direction.dot(&oc);
-        let c = oc.dot(&oc) - self.radius * self.radius;
-
-        let discriminant = b * b - 4.0 * a * c;
-
-        if discriminant >= 0.0 {
-            let t = (-b - discriminant.sqrt()) / (2.0 * a);
-            if t > 0.0 {
-                let hit_point = ray.at(t);
-                let normal = (hit_point - self.center).normalize();
-                HitRecord::new(true, t, hit_point, normal)
-            } else {
-                HitRecord::new(
-                    false,
-                    f64::INFINITY,
-                    Vec3::new(0.0, 0.0, 0.0),
-                    Vec3::new(0.0, 0.0, 0.0),
-                )
-            }
-        } else {
-            HitRecord::new(
-                false,
-                f64::INFINITY,
-                Vec3::new(0.0, 0.0, 0.0),
-                Vec3::new(0.0, 0.0, 0.0),
-            )
-        }
-    }
-
-    fn get_material(&self) -> &Material {
-        &self.material
     }
 }
