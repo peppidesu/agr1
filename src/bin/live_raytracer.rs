@@ -13,6 +13,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 // WASM support
+use rust_raytracer::accel::AccelKind;
 use rust_raytracer::gpu_scene::*;
 use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::material::Material;
@@ -57,6 +58,11 @@ struct UIState {
     // (raytracing mode only)
     heatmap: Option<HeatmapMetric>,
 
+    // Acceleration structure to trace with; the geometry is rebuilt when it changes
+    accel: AccelKind,
+    // Size and build time of the current acceleration structure, for display
+    accel_build_info: String,
+
     // Mesh properties
     mesh_color: [f32; 3],
     mesh_position: [f32; 3],
@@ -71,7 +77,7 @@ struct UIState {
 
     // Scene objects
     objects: Vec<SceneObject>,
-    // The objects the GPU geometry was last built from, to skip BVH rebuilds when
+    // The objects the GPU geometry was last built from, to skip acceleration structure rebuilds when
     // nothing that affects it changed
     applied_objects: Vec<SceneObject>,
 
@@ -127,6 +133,9 @@ struct State {
     // `None` when the scene was loaded from a glb file (then the scene is not editable)
     bunny_mesh: Option<Mesh>,
     original_mesh: Option<Mesh>,
+    // The meshes of a scene loaded from a glb file, as loaded (empty for the default scene);
+    // kept so the acceleration structure can be rebuilt over them
+    locked_meshes: Vec<Mesh>,
 
     // Camera control
     camera_position: Vec3,
@@ -361,12 +370,14 @@ impl State {
                 DefaultScene::new(width, height, original_bunny)
             }
         };
-        let scene_data = GpuSceneData::new(&scene, width, height, render_settings);
-        log::info!(
-            "GPU data: {} primitives, {} BVH nodes",
+        let accel = AccelKind::default();
+        let build_start = Instant::now();
+        let scene_data = GpuSceneData::new(&scene, width, height, render_settings, accel);
+        let accel_build_info = Self::accel_build_info(
             scene_data.uniform.resolution[2],
-            scene_data.uniform.accel_info[0]
+            build_start.elapsed().as_secs_f64(),
         );
+        log::info!("GPU data: {} ({})", accel.label(), accel_build_info);
         let scene_uniform = scene_data.uniform;
         let DefaultScene {
             camera,
@@ -375,10 +386,10 @@ impl State {
             ..
         } = scene;
         // Only the default scene has an editable bunny; a glb scene is shown as loaded.
-        let bunny = if scene_locked {
-            None
+        let (bunny, locked_meshes) = if scene_locked {
+            (None, meshes)
         } else {
-            meshes.into_iter().next()
+            (meshes.into_iter().next(), Vec::new())
         };
 
         // Create WGPU instance
@@ -737,6 +748,8 @@ impl State {
             samples_per_pixel: render_settings.samples_per_pixel,
             max_bounces: render_settings.max_bounces,
             heatmap: None,
+            accel,
+            accel_build_info,
             mesh_color: bunny.as_ref().map_or([1.0; 3], |bunny| {
                 [
                     bunny.material.color.x as f32,
@@ -804,6 +817,7 @@ impl State {
             last_heat_metric: None,
             bunny_mesh: bunny,
             original_mesh: original_bunny,
+            locked_meshes,
             accumulation_pipeline,
             accumulation_bind_group,
             accumulation_uniform_buffer,
@@ -1086,39 +1100,63 @@ impl State {
         let objects_changed =
             !self.ui_state.scene_locked && self.ui_state.objects != self.ui_state.applied_objects;
 
-        // The meshes and spheres share one BVH, so a change to either rebuilds the lot.
-        if let (true, Some(original_mesh)) =
-            (mesh_changed || objects_changed, self.original_mesh.as_ref())
-        {
-            if mesh_changed {
-                // Rebuild mesh with new transformations
-                let mut mesh = original_mesh.clone();
+        let accel_changed = self.ui_state.accel != self.raytracer.accel_kind();
 
-                mesh.material = Material::new_mixed(
-                    Vec3::new(
-                        self.ui_state.mesh_color[0] as f64,
-                        self.ui_state.mesh_color[1] as f64,
-                        self.ui_state.mesh_color[2] as f64,
-                    ),
-                    self.ui_state.mesh_roughness as f64,
-                    self.ui_state.mesh_metallic as f64,
-                );
+        if let (true, Some(original_mesh)) = (mesh_changed, self.original_mesh.as_ref()) {
+            // Rebuild mesh with new transformations
+            let mut mesh = original_mesh.clone();
 
-                // Apply transformations (fixed scale and rotation from initialization)
-                mesh.rotate_y(180.0);
-                mesh.transform(
-                    10.0,
-                    Vec3::new(
-                        self.ui_state.mesh_position[0] as f64,
-                        self.ui_state.mesh_position[1] as f64,
-                        self.ui_state.mesh_position[2] as f64,
-                    ),
-                );
-                self.bunny_mesh = Some(mesh);
-                self.ui_state.last_applied_mesh_position = self.ui_state.mesh_position;
-            }
+            mesh.material = Material::new_mixed(
+                Vec3::new(
+                    self.ui_state.mesh_color[0] as f64,
+                    self.ui_state.mesh_color[1] as f64,
+                    self.ui_state.mesh_color[2] as f64,
+                ),
+                self.ui_state.mesh_roughness as f64,
+                self.ui_state.mesh_metallic as f64,
+            );
 
-            let spheres: Vec<Sphere> = self
+            // Apply transformations (fixed scale and rotation from initialization)
+            mesh.rotate_y(180.0);
+            mesh.transform(
+                10.0,
+                Vec3::new(
+                    self.ui_state.mesh_position[0] as f64,
+                    self.ui_state.mesh_position[1] as f64,
+                    self.ui_state.mesh_position[2] as f64,
+                ),
+            );
+            self.bunny_mesh = Some(mesh);
+            self.ui_state.last_applied_mesh_position = self.ui_state.mesh_position;
+        }
+
+        // The meshes and spheres share one acceleration structure, so a change to either
+        // (or to the kind of structure) rebuilds the lot.
+        if mesh_changed || objects_changed || accel_changed {
+            self.rebuild_geometry();
+        }
+
+        self.scene_uniform.render_config[0] = self.ui_state.samples_per_pixel;
+        self.scene_uniform.render_config[1] = self.ui_state.max_bounces;
+        self.scene_uniform.render_config[3] = self.accumulated_frames; // Frame seed for temporal variation
+
+        // Upload uniform buffer
+        self.raytracer
+            .write_uniform(&self.queue, &self.scene_uniform);
+
+        // Reset accumulation when scene changes
+        self.accumulated_frames = 0;
+        self.camera_moved = true;
+    }
+
+    /// Rebuilds the GPU geometry and acceleration structure (of kind `ui_state.accel`) from
+    /// the current meshes and enabled objects. A glb scene is rebuilt from its meshes as
+    /// loaded.
+    fn rebuild_geometry(&mut self) {
+        let (meshes, spheres): (&[Mesh], Vec<Sphere>) = if self.ui_state.scene_locked {
+            (&self.locked_meshes, Vec::new())
+        } else {
+            let spheres = self
                 .ui_state
                 .objects
                 .iter()
@@ -1145,26 +1183,31 @@ impl State {
                     )
                 })
                 .collect();
+            (self.bunny_mesh.as_slice(), spheres)
+        };
 
-            let geometry = build_geometry(self.bunny_mesh.as_slice(), &spheres);
-            self.raytracer
-                .set_geometry(&self.device, &self.queue, &geometry);
-            self.scene_uniform.resolution[2] = geometry.primitives.len() as u32;
-            self.scene_uniform.accel_info[0] = geometry.bvh_nodes.len() as u32;
-            self.ui_state.applied_objects = self.ui_state.objects.clone();
-        }
-
-        self.scene_uniform.render_config[0] = self.ui_state.samples_per_pixel;
-        self.scene_uniform.render_config[1] = self.ui_state.max_bounces;
-        self.scene_uniform.render_config[3] = self.accumulated_frames; // Frame seed for temporal variation
-
-        // Upload uniform buffer
+        let build_start = Instant::now();
+        let geometry = build_geometry(meshes, &spheres, self.ui_state.accel);
+        self.ui_state.accel_build_info = Self::accel_build_info(
+            geometry.accel.primitives.len() as u32,
+            build_start.elapsed().as_secs_f64(),
+        );
+        log::info!(
+            "Rebuilt geometry: {} ({})",
+            geometry.accel_kind.label(),
+            self.ui_state.accel_build_info
+        );
         self.raytracer
-            .write_uniform(&self.queue, &self.scene_uniform);
+            .set_geometry(&self.device, &self.queue, &geometry);
+        self.scene_uniform.set_geometry(&geometry);
+        self.ui_state.applied_objects = self.ui_state.objects.clone();
+    }
 
-        // Reset accumulation when scene changes
-        self.accumulated_frames = 0;
-        self.camera_moved = true;
+    fn accel_build_info(primitives: u32, seconds: f64) -> String {
+        format!(
+            "{primitives} primitives, built in {:.1} ms",
+            seconds * 1000.0
+        )
     }
 
     fn padded_bytes_per_row(&self) -> u32 {
@@ -1352,6 +1395,22 @@ impl State {
                                             }
                                         });
                                 });
+                                ui.horizontal(|ui| {
+                                    ui.label("Acceleration:");
+                                    egui::ComboBox::from_id_source("accel_kind")
+                                        .selected_text(ui_state.accel.label())
+                                        .show_ui(ui, |ui| {
+                                            for kind in AccelKind::ALL {
+                                                if ui
+                                                    .selectable_value(&mut ui_state.accel, kind, kind.label())
+                                                    .changed()
+                                                {
+                                                    needs_update = true;
+                                                }
+                                            }
+                                        });
+                                });
+                                ui.label(&ui_state.accel_build_info);
                                 if ui_state.heatmap.is_some() {
                                     ui.label(if use_raytracing {
                                         "Dark = 0, bright = maximum (auto-scaled)."

@@ -12,9 +12,17 @@ src/
 ├── bin/
 │   ├── gpu_raytracer.rs      # GPU raytracer (offline)
 │   └── live_raytracer.rs     # GPU raytracer (interactive)
+├── accel/              # Acceleration structures (switchable at runtime)
+│   ├── mod.rs                # AccelKind registry + how to add a structure
+│   ├── bvh.rs                # Binary BVH, binned SAH build
+│   └── linear.rs             # No structure (linear scan baseline)
 ├── shaders/
 │   ├── raytracer.wgsl        # GPU raytracing compute shader
 │   ├── raytracer_normals.wgsl # GPU normals visualization
+│   ├── accel/                # One traversal (`accel_trace`) per structure
+│   │   ├── common.wgsl       # Interface contract + shared helpers
+│   │   ├── bvh.wgsl
+│   │   └── linear.wgsl
 │   └── display.wgsl          # Display shader
 ├── Core Modules
 ├── camera.rs           # Camera setup
@@ -46,8 +54,8 @@ Rust Host Code (gpu_raytracer.rs, live_raytracer.rs)
     ↓ (uploads scene data)
 GPU Buffers
     ├── SceneUniform (camera, lights, config)
-    ├── Primitive Buffer (triangles of every mesh + spheres, in BVH leaf order)
-    ├── BVH Buffer (one global BVH over all primitives)
+    ├── Primitive Buffer (triangles of every mesh + spheres, in the order the structure wants)
+    ├── Acceleration Buffer (binding 4: raw node data of the current structure)
     └── Material Buffer (one entry per mesh / sphere)
     ↓ (compute shader)
 WGSL Shader (raytracer.wgsl)
@@ -82,6 +90,17 @@ pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3)
 - Converts Rust structs to GPU buffer data
 - Handles float precision (f64 → f32)
 - Shared by both GPU implementations
+
+## Acceleration Structures
+
+Each structure is a Rust builder plus a WGSL traversal, registered in `AccelKind`
+(`src/accel/mod.rs`). The renderer compiles one shader variant per structure by
+concatenating `pixel_metrics.wgsl + accel/common.wgsl + accel/<kind>.wgsl + raytracer.wgsl`,
+so each structure owns its node layout at binding 4 and its `accel_trace` function.
+
+Switch structures in the live renderer under Render Settings → Acceleration (the geometry
+is rebuilt and the shader variant swapped), or with `gpu_raytracer --accel <kind>`.
+The steps for adding a structure are in the module docs of `src/accel/mod.rs`.
 
 ## Lighting Implementation
 
@@ -119,7 +138,7 @@ fn compute_lighting(hit: HitInfo, normal: vec3<f32>) -> vec3<f32> {
 - PBR (Physically Based Rendering) model
 
 ### Acceleration
-- GPU: Already uses some spatial optimization
+- More structures: see "Acceleration Structures" above
 
 ## Testing
 

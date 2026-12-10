@@ -3,21 +3,21 @@
 // Note: The GPU uses its own WGSL shader implementation of lighting,
 // separate from the CPU Scene and Light structs.
 
+use crate::accel::{AccelData, AccelKind, BuildPrimitive};
 use crate::camera::Camera;
 use crate::material::{Material, MaterialType};
 use crate::mesh::{Mesh, TextureImage};
 use crate::sphere::Sphere;
 use crate::vec3::Vec3;
 use bytemuck::{Pod, Zeroable};
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// Primitive kind tags (must match `raytracer.wgsl`).
 pub const PRIMITIVE_TRIANGLE: u32 = 0;
 pub const PRIMITIVE_SPHERE: u32 = 1;
 
-/// One BVH primitive: a triangle or a sphere. Both live in the same buffer so a single
-/// BVH can span every mesh and sphere in the scene. Must match the WGSL `Primitive`.
+/// One primitive: a triangle or a sphere. Both live in the same buffer so a single
+/// acceleration structure can span every mesh and sphere in the scene. Must match the WGSL `Primitive`.
 ///
 /// - Triangle: `p0`, `p1`, `p2` are the vertices, `n0`..`n2` the vertex normals.
 /// - Sphere: `p0` is the center, `p1[0]` the radius; the rest is unused.
@@ -60,7 +60,7 @@ pub struct SceneUniform {
     pub light_color: [f32; 4],
     pub ambient_color: [f32; 4],
     pub render_config: [u32; 4], // samples_per_pixel, max_bounces, padded_width_in_pixels, frame_seed
-    pub accel_info: [u32; 4],    // bvh_node_count, reserved
+    pub accel_info: [u32; 4],    // `AccelData::info` of the current acceleration structure
 }
 
 /// Per-pixel metrics written by `raytracer.wgsl` (binding 7), one entry per pixel
@@ -70,7 +70,7 @@ pub struct SceneUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct PixelMetrics {
-    /// BVH traversal steps: nodes popped from the traversal stack and tested.
+    /// Acceleration structure traversal steps: nodes visited (see `shaders/accel/common.wgsl`).
     pub traversal_steps: u32,
     /// Ray-primitive intersection checks (triangles + spheres).
     pub isect_checks: u32,
@@ -79,27 +79,16 @@ pub struct PixelMetrics {
     pub ray_traversals: u32,
 }
 
+impl SceneUniform {
+    /// Updates the primitive count and `accel_info` for new `geometry`.
+    pub fn set_geometry(&mut self, geometry: &GpuGeometry) {
+        self.resolution[2] = geometry.accel.primitives.len() as u32;
+        self.accel_info = geometry.accel.info;
+    }
+}
+
 pub fn vec3_to_array(vec: Vec3, w: f32) -> [f32; 4] {
     [vec.x as f32, vec.y as f32, vec.z as f32, w]
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct GpuBvhNode {
-    pub bounds_min: [f32; 4],
-    pub bounds_max: [f32; 4],
-    pub left_first: u32,
-    pub prim_count: u32,
-    pub right_child: u32,
-    pub _padding: u32,
-}
-
-#[derive(Clone, Copy)]
-struct BuildPrimitive {
-    primitive: GpuPrimitive,
-    bounds_min: Vec3,
-    bounds_max: Vec3,
-    centroid: Vec3,
 }
 
 fn triangle_bounds(v0: Vec3, v1: Vec3, v2: Vec3) -> (Vec3, Vec3) {
@@ -114,277 +103,6 @@ fn triangle_bounds(v0: Vec3, v1: Vec3, v2: Vec3) -> (Vec3, Vec3) {
         v0.z.max(v1.z).max(v2.z),
     );
     (min, max)
-}
-
-fn centroid_component(primitive: &BuildPrimitive, axis: usize) -> f64 {
-    match axis {
-        0 => primitive.centroid.x,
-        1 => primitive.centroid.y,
-        _ => primitive.centroid.z,
-    }
-}
-
-fn axis_value(vec: Vec3, axis: usize) -> f64 {
-    match axis {
-        0 => vec.x,
-        1 => vec.y,
-        _ => vec.z,
-    }
-}
-
-fn surface_area(min: Vec3, max: Vec3) -> f64 {
-    let dx = (max.x - min.x).max(0.0);
-    let dy = (max.y - min.y).max(0.0);
-    let dz = (max.z - min.z).max(0.0);
-    2.0 * (dx * dy + dy * dz + dz * dx)
-}
-
-/// A bucket used by the binned Surface Area Heuristic builder.
-#[derive(Clone, Copy)]
-struct SahBin {
-    count: usize,
-    bounds_min: Vec3,
-    bounds_max: Vec3,
-}
-
-impl SahBin {
-    fn empty() -> Self {
-        SahBin {
-            count: 0,
-            bounds_min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-            bounds_max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-        }
-    }
-
-    fn expand(&mut self, min: Vec3, max: Vec3) {
-        self.bounds_min.x = self.bounds_min.x.min(min.x);
-        self.bounds_min.y = self.bounds_min.y.min(min.y);
-        self.bounds_min.z = self.bounds_min.z.min(min.z);
-        self.bounds_max.x = self.bounds_max.x.max(max.x);
-        self.bounds_max.y = self.bounds_max.y.max(max.y);
-        self.bounds_max.z = self.bounds_max.z.max(max.z);
-    }
-
-    fn merge(&mut self, other: &SahBin) {
-        self.count += other.count;
-        if other.count > 0 {
-            self.expand(other.bounds_min, other.bounds_max);
-        }
-    }
-
-    fn area(&self) -> f64 {
-        if self.count == 0 {
-            0.0
-        } else {
-            surface_area(self.bounds_min, self.bounds_max)
-        }
-    }
-}
-
-/// Reorder `indices` so that primitives whose centroid is below `split` along
-/// `axis` come first. Returns the number of primitives on the left side.
-fn partition_indices(
-    indices: &mut [usize],
-    primitives: &[BuildPrimitive],
-    axis: usize,
-    split: f64,
-) -> usize {
-    let mut left = 0usize;
-    for i in 0..indices.len() {
-        if centroid_component(&primitives[indices[i]], axis) < split {
-            indices.swap(left, i);
-            left += 1;
-        }
-    }
-    left
-}
-
-/// Sort `indices` along `axis` and return the median offset (always a valid,
-/// non-empty split for slices of length >= 2). Used as a fallback when SAH
-/// cannot find a useful split (e.g. coincident centroids).
-fn median_split(indices: &mut [usize], primitives: &[BuildPrimitive], axis: usize) -> usize {
-    indices.sort_by(|&a, &b| {
-        centroid_component(&primitives[a], axis)
-            .partial_cmp(&centroid_component(&primitives[b], axis))
-            .unwrap_or(Ordering::Equal)
-    });
-    indices.len() / 2
-}
-
-fn merge_bounds(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> (Vec3, Vec3) {
-    let min = Vec3::new(
-        min_a.x.min(min_b.x),
-        min_a.y.min(min_b.y),
-        min_a.z.min(min_b.z),
-    );
-    let max = Vec3::new(
-        max_a.x.max(max_b.x),
-        max_a.y.max(max_b.y),
-        max_a.z.max(max_b.z),
-    );
-    (min, max)
-}
-
-fn build_bvh_nodes(
-    primitives: &[BuildPrimitive],
-    indices: &mut [usize],
-    start: usize,
-    end: usize,
-    nodes: &mut Vec<GpuBvhNode>,
-    output_primitives: &mut Vec<GpuPrimitive>,
-) -> (u32, Vec3, Vec3) {
-    const MAX_LEAF_SIZE: usize = 4;
-
-    let node_index = nodes.len() as u32;
-    nodes.push(GpuBvhNode::zeroed());
-
-    let count = end - start;
-
-    if count <= MAX_LEAF_SIZE {
-        let first_prim = output_primitives.len() as u32;
-        let mut bounds_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut bounds_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-        for &idx in &indices[start..end] {
-            let primitive = &primitives[idx];
-            output_primitives.push(primitive.primitive);
-            bounds_min.x = bounds_min.x.min(primitive.bounds_min.x);
-            bounds_min.y = bounds_min.y.min(primitive.bounds_min.y);
-            bounds_min.z = bounds_min.z.min(primitive.bounds_min.z);
-            bounds_max.x = bounds_max.x.max(primitive.bounds_max.x);
-            bounds_max.y = bounds_max.y.max(primitive.bounds_max.y);
-            bounds_max.z = bounds_max.z.max(primitive.bounds_max.z);
-        }
-
-        nodes[node_index as usize] = GpuBvhNode {
-            bounds_min: vec3_to_array(bounds_min, 0.0),
-            bounds_max: vec3_to_array(bounds_max, 0.0),
-            left_first: first_prim,
-            prim_count: count as u32,
-            right_child: 0,
-            _padding: 0,
-        };
-
-        return (node_index, bounds_min, bounds_max);
-    }
-
-    // Compute centroid bounds to determine split axis
-    let mut centroid_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut centroid_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-    for &idx in &indices[start..end] {
-        let c = primitives[idx].centroid;
-        centroid_min.x = centroid_min.x.min(c.x);
-        centroid_min.y = centroid_min.y.min(c.y);
-        centroid_min.z = centroid_min.z.min(c.z);
-        centroid_max.x = centroid_max.x.max(c.x);
-        centroid_max.y = centroid_max.y.max(c.y);
-        centroid_max.z = centroid_max.z.max(c.z);
-    }
-
-    let extent = Vec3::new(
-        centroid_max.x - centroid_min.x,
-        centroid_max.y - centroid_min.y,
-        centroid_max.z - centroid_min.z,
-    );
-
-    // Largest-extent axis, used as the SAH fallback when no good split exists.
-    let mut largest_axis = 0;
-    if extent.y > extent.x {
-        largest_axis = 1;
-    }
-    if extent.z > axis_value(extent, largest_axis) {
-        largest_axis = 2;
-    }
-
-    // Binned Surface Area Heuristic: evaluate candidate split planes across all
-    // three axes and pick the one minimising expected traversal cost. This
-    // produces tighter, faster-to-traverse trees than a plain median split.
-    const NUM_BINS: usize = 12;
-    let mut best_cost = f64::INFINITY;
-    let mut best_axis = largest_axis;
-    let mut best_split = 0.0f64;
-    let mut found_split = false;
-
-    for axis in 0..3 {
-        let axis_min = axis_value(centroid_min, axis);
-        let axis_extent = axis_value(extent, axis);
-        if axis_extent <= 0.0 {
-            continue;
-        }
-
-        let mut bins = [SahBin::empty(); NUM_BINS];
-        let scale = NUM_BINS as f64 / axis_extent;
-        for &idx in &indices[start..end] {
-            let c = centroid_component(&primitives[idx], axis);
-            let mut bin = ((c - axis_min) * scale) as usize;
-            if bin >= NUM_BINS {
-                bin = NUM_BINS - 1;
-            }
-            bins[bin].count += 1;
-            bins[bin].expand(primitives[idx].bounds_min, primitives[idx].bounds_max);
-        }
-
-        // Prefix sweep: bounds/count of everything left of each split plane.
-        let mut left_area = [0.0f64; NUM_BINS - 1];
-        let mut left_count = [0usize; NUM_BINS - 1];
-        let mut acc = SahBin::empty();
-        for i in 0..(NUM_BINS - 1) {
-            acc.merge(&bins[i]);
-            left_area[i] = acc.area();
-            left_count[i] = acc.count;
-        }
-
-        // Suffix sweep: combine with the right side to score each plane.
-        let mut acc_right = SahBin::empty();
-        for i in (0..(NUM_BINS - 1)).rev() {
-            acc_right.merge(&bins[i + 1]);
-            if left_count[i] == 0 || acc_right.count == 0 {
-                continue;
-            }
-            let cost =
-                left_area[i] * left_count[i] as f64 + acc_right.area() * acc_right.count as f64;
-            if cost < best_cost {
-                best_cost = cost;
-                best_axis = axis;
-                best_split = axis_min + (i as f64 + 1.0) * (axis_extent / NUM_BINS as f64);
-                found_split = true;
-            }
-        }
-    }
-
-    let left_count = {
-        let slice = &mut indices[start..end];
-        let mut lc = if found_split {
-            partition_indices(slice, primitives, best_axis, best_split)
-        } else {
-            median_split(slice, primitives, best_axis)
-        };
-        // Guard against a degenerate partition (all primitives on one side).
-        if lc == 0 || lc == count {
-            lc = median_split(slice, primitives, best_axis);
-        }
-        lc
-    };
-    let mid = start + left_count;
-
-    let (left_child, left_min, left_max) =
-        build_bvh_nodes(primitives, indices, start, mid, nodes, output_primitives);
-    let (right_child, right_min, right_max) =
-        build_bvh_nodes(primitives, indices, mid, end, nodes, output_primitives);
-
-    let (bounds_min, bounds_max) = merge_bounds(left_min, left_max, right_min, right_max);
-
-    nodes[node_index as usize] = GpuBvhNode {
-        bounds_min: vec3_to_array(bounds_min, 0.0),
-        bounds_max: vec3_to_array(bounds_max, 0.0),
-        left_first: left_child,
-        prim_count: 0,
-        right_child,
-        _padding: 0,
-    };
-
-    (node_index, bounds_min, bounds_max)
 }
 
 pub fn material_to_gpu(material: &Material) -> GpuMaterial {
@@ -406,23 +124,16 @@ pub fn material_to_gpu(material: &Material) -> GpuMaterial {
 }
 
 /// Everything the shader needs to trace the scene's geometry: one primitive list, the
-/// single BVH over all of it, and the materials the primitives point into.
+/// acceleration structure over all of it, and the materials the primitives point into.
 pub struct GpuGeometry {
-    /// Triangles and spheres, in BVH leaf order.
-    pub primitives: Vec<GpuPrimitive>,
-    pub bvh_nodes: Vec<GpuBvhNode>,
+    /// Which acceleration structure `accel` holds (selects the shader variant).
+    pub accel_kind: AccelKind,
+    /// Triangles and spheres (`accel.primitives`, in the order the structure wants) and the
+    /// structure's node data.
+    pub accel: AccelData,
     pub materials: Vec<GpuMaterial>,
     /// Base color textures; a material's `params[3]` is an index into this list.
     pub textures: Vec<Arc<TextureImage>>,
-}
-
-fn build_primitive(primitive: GpuPrimitive, bounds_min: Vec3, bounds_max: Vec3) -> BuildPrimitive {
-    BuildPrimitive {
-        primitive,
-        bounds_min,
-        bounds_max,
-        centroid: (bounds_min + bounds_max) * 0.5,
-    }
 }
 
 fn mesh_primitives(mesh: &Mesh, material: u32, out: &mut Vec<BuildPrimitive>) {
@@ -456,7 +167,7 @@ fn mesh_primitives(mesh: &Mesh, material: u32, out: &mut Vec<BuildPrimitive>) {
             uv2: [uv2.0, uv2.1, 0.0, 0.0],
         };
         let (bounds_min, bounds_max) = triangle_bounds(v0, v1, v2);
-        out.push(build_primitive(primitive, bounds_min, bounds_max));
+        out.push(BuildPrimitive::new(primitive, bounds_min, bounds_max));
     }
 }
 
@@ -470,16 +181,17 @@ fn sphere_primitive(sphere: &Sphere, material: u32) -> BuildPrimitive {
         material,
         ..GpuPrimitive::zeroed()
     };
-    build_primitive(
+    BuildPrimitive::new(
         primitive,
         Vec3::new(c.x - r, c.y - r, c.z - r),
         Vec3::new(c.x + r, c.y + r, c.z + r),
     )
 }
 
-/// Packs every mesh and sphere into one primitive list with a single global BVH over all
-/// of it. Each mesh and sphere gets one entry in the material table.
-pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
+/// Packs every mesh and sphere into one primitive list with a single acceleration structure
+/// of kind `accel_kind` over all of it. Each mesh and sphere gets one entry in the material
+/// table.
+pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere], accel_kind: AccelKind) -> GpuGeometry {
     let mut materials = Vec::with_capacity(meshes.len() + spheres.len());
     let mut primitives = Vec::new();
     let mut textures: Vec<Arc<TextureImage>> = Vec::new();
@@ -506,30 +218,16 @@ pub fn build_geometry(meshes: &[Mesh], spheres: &[Sphere]) -> GpuGeometry {
         primitives.push(sphere_primitive(sphere, material));
     }
 
-    if primitives.is_empty() {
-        return GpuGeometry {
-            primitives: Vec::new(),
-            bvh_nodes: Vec::new(),
-            materials,
-            textures,
-        };
-    }
-
-    let mut indices: Vec<usize> = (0..primitives.len()).collect();
-    let mut nodes = Vec::new();
-    let mut ordered = Vec::with_capacity(primitives.len());
-    build_bvh_nodes(
-        &primitives,
-        &mut indices,
-        0,
-        primitives.len(),
-        &mut nodes,
-        &mut ordered,
-    );
+    // Builders never see an empty scene; the traversals handle a primitive count of 0.
+    let accel = if primitives.is_empty() {
+        AccelData::default()
+    } else {
+        accel_kind.build(&primitives)
+    };
 
     GpuGeometry {
-        primitives: ordered,
-        bvh_nodes: nodes,
+        accel_kind,
+        accel,
         materials,
         textures,
     }
@@ -555,6 +253,7 @@ pub fn camera_frame(camera: &Camera) -> (Vec3, Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::bvh::GpuBvhNode;
 
     fn quad(offset: Vec3, material: Material) -> Mesh {
         let vertices = vec![
@@ -584,9 +283,9 @@ mod tests {
         let glass = Material::new_dielectric(Vec3::new(1.0, 1.0, 1.0), 0.0);
         let spheres = [Sphere::new(Vec3::new(0.0, 5.0, 0.0), 2.0, glass)];
 
-        let geometry = build_geometry(&meshes, &spheres);
+        let geometry = build_geometry(&meshes, &spheres, AccelKind::Bvh);
 
-        assert_eq!(geometry.primitives.len(), 5);
+        assert_eq!(geometry.accel.primitives.len(), 5);
         assert_eq!(geometry.materials.len(), 3);
         assert_eq!(geometry.materials[0], material_to_gpu(&red));
         assert_eq!(geometry.materials[1].params[2], 1.0, "metallic tag");
@@ -594,6 +293,7 @@ mod tests {
 
         let count = |kind, material| {
             geometry
+                .accel
                 .primitives
                 .iter()
                 .filter(|p| p.kind == kind && p.material == material)
@@ -604,6 +304,7 @@ mod tests {
         assert_eq!(count(PRIMITIVE_SPHERE, 2), 1);
 
         let sphere = geometry
+            .accel
             .primitives
             .iter()
             .find(|p| p.kind == PRIMITIVE_SPHERE)
@@ -623,11 +324,13 @@ mod tests {
             .map(|i| Sphere::new(Vec3::new(i as f64 * 3.0, 4.0, 0.0), 1.0, material))
             .collect();
 
-        let geometry = build_geometry(&meshes, &spheres);
-        assert_eq!(geometry.primitives.len(), 12 + 4);
+        let geometry = build_geometry(&meshes, &spheres, AccelKind::Bvh);
+        assert_eq!(geometry.accel.primitives.len(), 12 + 4);
 
-        let mut covered = vec![0; geometry.primitives.len()];
-        for node in geometry.bvh_nodes.iter().filter(|n| n.prim_count > 0) {
+        let nodes: Vec<GpuBvhNode> = bytemuck::pod_collect_to_vec(&geometry.accel.data);
+        assert_eq!(geometry.accel.info[0] as usize, nodes.len());
+        let mut covered = vec![0; geometry.accel.primitives.len()];
+        for node in nodes.iter().filter(|n| n.prim_count > 0) {
             for i in node.left_first..node.left_first + node.prim_count {
                 covered[i as usize] += 1;
             }
@@ -637,8 +340,8 @@ mod tests {
             "each primitive in one leaf"
         );
 
-        let root = &geometry.bvh_nodes[0];
-        for p in &geometry.primitives {
+        let root = &nodes[0];
+        for p in &geometry.accel.primitives {
             let (lo, hi) = match p.kind {
                 PRIMITIVE_SPHERE => {
                     let r = p.p1[0];
@@ -668,8 +371,36 @@ mod tests {
     }
 
     #[test]
-    fn empty_scene_has_no_bvh() {
-        let geometry = build_geometry(&[], &[]);
-        assert!(geometry.primitives.is_empty() && geometry.bvh_nodes.is_empty());
+    fn empty_scene_has_no_accel_data() {
+        for kind in AccelKind::ALL {
+            let geometry = build_geometry(&[], &[], kind);
+            assert!(geometry.accel.primitives.is_empty() && geometry.accel.data.is_empty());
+        }
+    }
+
+    /// Every acceleration structure must hand back each primitive exactly once (in any order).
+    #[test]
+    fn every_accel_keeps_every_primitive() {
+        let material = Material::new(Vec3::new(1.0, 1.0, 1.0), 0.5);
+        let meshes: Vec<Mesh> = (0..5)
+            .map(|i| quad(Vec3::new(i as f64 * 2.0, 0.0, 0.0), material))
+            .collect();
+        let spheres: Vec<Sphere> = (0..3)
+            .map(|i| Sphere::new(Vec3::new(i as f64 * 2.0, 4.0, 0.0), 1.0, material))
+            .collect();
+        let key = |p: &GpuPrimitive| bytemuck::bytes_of(p).to_vec();
+        let mut expected: Vec<_> = build_geometry(&meshes, &spheres, AccelKind::Linear)
+            .accel
+            .primitives
+            .iter()
+            .map(key)
+            .collect();
+        expected.sort();
+        for kind in AccelKind::ALL {
+            let geometry = build_geometry(&meshes, &spheres, kind);
+            let mut got: Vec<_> = geometry.accel.primitives.iter().map(key).collect();
+            got.sort();
+            assert_eq!(got, expected, "{kind:?}");
+        }
     }
 }

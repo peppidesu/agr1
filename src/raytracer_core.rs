@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use anyhow::{Result, anyhow};
 use wgpu::util::DeviceExt;
 
+use crate::accel::{AccelKind, COMMON_WGSL};
 use crate::camera::Camera;
 use crate::gpu_scene::{
     GpuGeometry, PixelMetrics, SceneUniform, build_geometry, camera_frame, vec3_to_array,
@@ -20,20 +21,36 @@ use crate::sphere::Sphere;
 use crate::texture::Texture;
 use crate::vec3::Vec3;
 
-/// Source of the path tracing compute shader.
-pub const RAYTRACER_SHADER: &str = concat!(
-    include_str!("shaders/pixel_metrics.wgsl"),
-    include_str!("shaders/raytracer.wgsl")
-);
-/// Source of the normals-visualisation compute shader (same bind group layout).
-pub const NORMALS_SHADER: &str = include_str!("shaders/raytracer_normals.wgsl");
+/// Source of the path tracing compute shader, with the traversal of acceleration structure
+/// `accel` compiled in.
+pub fn raytracer_shader(accel: AccelKind) -> String {
+    [
+        include_str!("shaders/pixel_metrics.wgsl"),
+        COMMON_WGSL,
+        accel.wgsl(),
+        include_str!("shaders/raytracer.wgsl"),
+    ]
+    .join("\n")
+}
+
+/// Source of the normals-visualisation compute shader (same bind group layout), with the
+/// traversal of acceleration structure `accel` compiled in.
+pub fn normals_shader(accel: AccelKind) -> String {
+    [
+        include_str!("shaders/pixel_metrics.wgsl"),
+        COMMON_WGSL,
+        accel.wgsl(),
+        include_str!("shaders/raytracer_normals.wgsl"),
+    ]
+    .join("\n")
+}
 
 // ---------------------------------------------------------------------------
 // Scene
 // ---------------------------------------------------------------------------
 
 /// The default demo scene: the bunny, a floor sphere, a metal sphere and a glass sphere.
-/// Any number of meshes and spheres work; they all end up in one BVH.
+/// Any number of meshes and spheres work; they all end up in one acceleration structure.
 pub struct DefaultScene {
     pub camera: Camera,
     /// The bunny as loaded, before rotation and scaling (the live UI re-derives from it).
@@ -161,8 +178,14 @@ pub struct GpuSceneData {
 }
 
 impl GpuSceneData {
-    pub fn new(scene: &DefaultScene, width: u32, height: u32, settings: RenderSettings) -> Self {
-        let geometry = build_geometry(&scene.meshes, &scene.spheres);
+    pub fn new(
+        scene: &DefaultScene,
+        width: u32,
+        height: u32,
+        settings: RenderSettings,
+        accel: AccelKind,
+    ) -> Self {
+        let geometry = build_geometry(&scene.meshes, &scene.spheres, accel);
         let (lower_left_corner, horizontal, vertical) = camera_frame(&scene.camera);
 
         let directional_dir = Vec3::new(3.0, -3.0, 3.0).normalize();
@@ -171,7 +194,7 @@ impl GpuSceneData {
         let ambient_color = Vec3::new(0.1, 0.1, 0.1) * 0.2;
 
         let uniform = SceneUniform {
-            resolution: [width, height, geometry.primitives.len() as u32, 0],
+            resolution: [width, height, geometry.accel.primitives.len() as u32, 0],
             camera_position: vec3_to_array(scene.camera.position, 0.0),
             lower_left_corner: vec3_to_array(lower_left_corner, 0.0),
             horizontal: vec3_to_array(horizontal, 0.0),
@@ -185,7 +208,7 @@ impl GpuSceneData {
                 padded_width(width),
                 0,
             ],
-            accel_info: [geometry.bvh_nodes.len() as u32, 0, 0, 0],
+            accel_info: geometry.accel.info,
         };
 
         GpuSceneData { uniform, geometry }
@@ -207,6 +230,25 @@ fn storage_buffer<T: bytemuck::Pod>(
         usage: wgpu::BufferUsages::STORAGE,
     })
 }
+
+/// The STORAGE buffer for an acceleration structure's raw node data (binding 4).
+///
+/// Padded to at least [`MIN_ACCEL_BUFFER_SIZE`] bytes (and to a multiple of 16), because the
+/// shader validates the binding against its declared element type: an empty or tiny buffer
+/// would be rejected by a structure whose node is, say, 48 bytes.
+fn accel_buffer(device: &wgpu::Device, data: &[u8]) -> wgpu::Buffer {
+    let size = data.len().max(MIN_ACCEL_BUFFER_SIZE).next_multiple_of(16);
+    let mut contents = data.to_vec();
+    contents.resize(size, 0);
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("accel-buffer"),
+        contents: &contents,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+/// Smallest size of the binding-4 buffer; larger than any sensible node struct.
+pub const MIN_ACCEL_BUFFER_SIZE: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Output buffers
@@ -398,7 +440,7 @@ fn create_environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 // ---------------------------------------------------------------------------
 
 /// Read-write and read-only storage buffers the compute shader binds: primitives,
-/// materials, image, BVH and metrics. `Limits::downlevel_defaults()` only allows 4 per stage, so
+/// materials, image, acceleration structure and metrics. `Limits::downlevel_defaults()` only allows 4 per stage, so
 /// devices created with it need [`with_required_limits`].
 pub const COMPUTE_STORAGE_BUFFERS: u32 = 5;
 
@@ -467,7 +509,7 @@ struct ComputeBindings<'a> {
     pub primitives: &'a wgpu::Buffer,
     pub materials: &'a wgpu::Buffer,
     pub image: &'a wgpu::Buffer,
-    pub bvh: &'a wgpu::Buffer,
+    pub accel: &'a wgpu::Buffer,
     pub environment_view: &'a wgpu::TextureView,
     pub environment_sampler: &'a wgpu::Sampler,
     pub metrics: &'a wgpu::Buffer,
@@ -498,7 +540,7 @@ fn create_compute_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLay
             buffer(1, read_only),                        // primitives (triangles and spheres)
             buffer(2, read_only),                        // materials
             buffer(3, read_write),                       // image output
-            buffer(4, read_only),                        // BVH nodes
+            buffer(4, read_only),                        // acceleration structure (AccelData::data)
             wgpu::BindGroupLayoutEntry {
                 binding: 5, // environment map
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -552,7 +594,7 @@ fn create_compute_bind_group(
             entry(1, bindings.primitives.as_entire_binding()),
             entry(2, bindings.materials.as_entire_binding()),
             entry(3, bindings.image.as_entire_binding()),
-            entry(4, bindings.bvh.as_entire_binding()),
+            entry(4, bindings.accel.as_entire_binding()),
             entry(
                 5,
                 wgpu::BindingResource::TextureView(bindings.environment_view),
@@ -615,7 +657,9 @@ pub enum RenderMode {
 pub struct Raytracer {
     uniform: wgpu::Buffer,
     primitives: wgpu::Buffer,
-    bvh: wgpu::Buffer,
+    accel: wgpu::Buffer,
+    /// The structure in `accel`; `pipeline` and `normals_pipeline` are compiled for it.
+    accel_kind: AccelKind,
     materials: wgpu::Buffer,
     output: OutputBuffers,
     heatmap: HeatmapPass,
@@ -642,18 +686,9 @@ impl Raytracer {
         environment: (u32, u32, &[u8]),
     ) -> Self {
         let bind_group_layout = create_compute_bind_group_layout(device);
-        let pipeline = create_compute_pipeline(
-            device,
-            &bind_group_layout,
-            "raytracer-pipeline",
-            RAYTRACER_SHADER,
-        );
-        let normals_pipeline = create_compute_pipeline(
-            device,
-            &bind_group_layout,
-            "raytracer-normals-pipeline",
-            NORMALS_SHADER,
-        );
+        let accel_kind = scene.geometry.accel_kind;
+        let (pipeline, normals_pipeline) =
+            Self::create_pipelines(device, &bind_group_layout, accel_kind);
 
         let output = OutputBuffers::new(device, width, height);
         let heatmap = HeatmapPass::new(device, &output.metrics, width, height);
@@ -666,8 +701,9 @@ impl Raytracer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let primitives = storage_buffer(device, "primitive-buffer", &scene.geometry.primitives);
-        let bvh = storage_buffer(device, "bvh-buffer", &scene.geometry.bvh_nodes);
+        let primitives =
+            storage_buffer(device, "primitive-buffer", &scene.geometry.accel.primitives);
+        let accel = accel_buffer(device, &scene.geometry.accel.data);
         let materials = storage_buffer(device, "material-buffer", &scene.geometry.materials);
         let environment_sampler = create_environment_sampler(device);
         let base_color_textures =
@@ -679,7 +715,7 @@ impl Raytracer {
             &uniform,
             &primitives,
             &materials,
-            &bvh,
+            &accel,
             &output,
             &environment_texture,
             &environment_sampler,
@@ -690,7 +726,8 @@ impl Raytracer {
         Raytracer {
             uniform,
             primitives,
-            bvh,
+            accel,
+            accel_kind,
             materials,
             output,
             heatmap,
@@ -707,6 +744,28 @@ impl Raytracer {
         }
     }
 
+    /// The path tracing and normals pipelines for acceleration structure `accel`.
+    fn create_pipelines(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        accel: AccelKind,
+    ) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
+        (
+            create_compute_pipeline(
+                device,
+                layout,
+                "raytracer-pipeline",
+                &raytracer_shader(accel),
+            ),
+            create_compute_pipeline(
+                device,
+                layout,
+                "raytracer-normals-pipeline",
+                &normals_shader(accel),
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_bind_group(
         device: &wgpu::Device,
@@ -714,7 +773,7 @@ impl Raytracer {
         uniform: &wgpu::Buffer,
         primitives: &wgpu::Buffer,
         materials: &wgpu::Buffer,
-        bvh: &wgpu::Buffer,
+        accel: &wgpu::Buffer,
         output: &OutputBuffers,
         environment_texture: &wgpu::Texture,
         environment_sampler: &wgpu::Sampler,
@@ -735,7 +794,7 @@ impl Raytracer {
                 primitives,
                 materials,
                 image: &output.image,
-                bvh,
+                accel,
                 environment_view: &environment_view,
                 environment_sampler,
                 metrics: &output.metrics,
@@ -752,7 +811,7 @@ impl Raytracer {
             &self.uniform,
             &self.primitives,
             &self.materials,
-            &self.bvh,
+            &self.accel,
             &self.output,
             &self.environment_texture,
             &self.environment_sampler,
@@ -761,13 +820,19 @@ impl Raytracer {
         );
     }
 
+    /// The acceleration structure currently in use.
+    pub fn accel_kind(&self) -> AccelKind {
+        self.accel_kind
+    }
+
     /// Uploads the scene uniform (camera, counts, settings, frame seed).
     pub fn write_uniform(&self, queue: &wgpu::Queue, uniform: &SceneUniform) {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniform));
     }
 
-    /// Replaces all geometry (meshes and spheres, the BVH over them, the materials).
-    /// Update the primitive and BVH node counts in the uniform too.
+    /// Replaces all geometry (meshes and spheres, the acceleration structure over them, the
+    /// materials). Switches shader variant if the acceleration structure kind changed.
+    /// Update the uniform too ([`SceneUniform::set_geometry`]).
     pub fn set_geometry(
         &mut self,
         device: &wgpu::Device,
@@ -775,8 +840,13 @@ impl Raytracer {
         geometry: &GpuGeometry,
     ) {
         self.base_color_textures = create_base_color_textures(device, queue, &geometry.textures);
-        self.primitives = storage_buffer(device, "primitive-buffer", &geometry.primitives);
-        self.bvh = storage_buffer(device, "bvh-buffer", &geometry.bvh_nodes);
+        self.primitives = storage_buffer(device, "primitive-buffer", &geometry.accel.primitives);
+        self.accel = accel_buffer(device, &geometry.accel.data);
+        if geometry.accel_kind != self.accel_kind {
+            self.accel_kind = geometry.accel_kind;
+            (self.pipeline, self.normals_pipeline) =
+                Self::create_pipelines(device, &self.bind_group_layout, self.accel_kind);
+        }
         self.materials = storage_buffer(device, "material-buffer", &geometry.materials);
         self.rebuild_bind_group(device);
     }

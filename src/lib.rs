@@ -1,5 +1,6 @@
 // Library file to export modules for use in binaries
 
+pub mod accel;
 pub mod camera;
 pub mod material;
 pub mod mesh;

@@ -11,7 +11,7 @@ struct SceneUniform {
     accel_info: vec4<u32>,
 };
 
-// One BVH primitive: a triangle or a sphere (must match `GpuPrimitive` in gpu_scene.rs).
+// One primitive: a triangle or a sphere (must match `GpuPrimitive` in gpu_scene.rs).
 // - Triangle: p0, p1, p2 are the vertices and n0..n2 the vertex normals.
 // - Sphere: p0 is the center and p1.x the radius.
 struct Primitive {
@@ -34,15 +34,6 @@ struct Material {
     color: vec4<f32>,  // xyz: color, w: unused
     params: vec4<f32>, // x: roughness, y: metallic, z: material_type, w: texture layer (< 0 = none)
     emissive: vec4<f32>, // xyz: emitted radiance
-};
-
-struct BvhNode {
-    bounds_min: vec4<f32>,
-    bounds_max: vec4<f32>,
-    left_first: u32,
-    prim_count: u32,
-    right_child: u32,
-    _padding: u32,
 };
 
 struct HitInfo {
@@ -70,9 +61,6 @@ var<storage, read> materials: array<Material>;
 @group(0) @binding(3)
 var<storage, read_write> image: array<vec4<f32>>;
 
-@group(0) @binding(4)
-var<storage, read> bvh_nodes: array<BvhNode>;
-
 @group(0) @binding(5)
 var environment_map: texture_2d<f32>;
 
@@ -96,7 +84,6 @@ var base_color_sampler: sampler;
 // Zero-initialised by default.
 var<private> pixel_metrics: PixelMetrics;
 
-const BVH_STACK_SIZE: u32 = 64u;
 const LARGE_DISTANCE: f32 = 1e30;
 
 // PCG3D: a high-quality integer hash (Mark Jarzynski & Marc Olano, JCGT 2020).
@@ -367,126 +354,15 @@ fn intersect_primitive(origin: vec3<f32>, dir: vec3<f32>, prim: Primitive) -> Hi
     return intersect_triangle(origin, dir, prim);
 }
 
-fn make_safe_dir(dir: vec3<f32>) -> vec3<f32> {
-    let eps = 1e-6;
-    let sign_x = select(1.0, -1.0, dir.x < 0.0);
-    let sign_y = select(1.0, -1.0, dir.y < 0.0);
-    let sign_z = select(1.0, -1.0, dir.z < 0.0);
-    let adjust_x = select(0.0, sign_x * eps, abs(dir.x) < eps);
-    let adjust_y = select(0.0, sign_y * eps, abs(dir.y) < eps);
-    let adjust_z = select(0.0, sign_z * eps, abs(dir.z) < eps);
-    return vec3<f32>(dir.x + adjust_x, dir.y + adjust_y, dir.z + adjust_z);
-}
-
-fn aabb_entry_distance(origin: vec3<f32>, inv_dir: vec3<f32>, bounds_min: vec3<f32>, bounds_max: vec3<f32>) -> f32 {
-    let t1 = (bounds_min - origin) * inv_dir;
-    let t2 = (bounds_max - origin) * inv_dir;
-    let tmin = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
-    let tmax = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
-    if (tmax >= max(tmin, 0.0)) {
-        return tmin;
-    }
-    return LARGE_DISTANCE;
-}
-
-fn trace_ray_bvh(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
-    var closest_hit = HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
-    let primitive_count = scene.resolution.z;
-    if (primitive_count == 0u) {
-        return closest_hit;
-    }
-
-    let node_count = scene.accel_info.x;
-    if (node_count == 0u) {
-        for (var i: u32 = 0u; i < primitive_count; i = i + 1u) {
-            let hit = intersect_primitive(origin, dir, primitives[i]);
-            if (hit.hit && hit.dist < closest_hit.dist) {
-                closest_hit = hit;
-            }
-        }
-        return closest_hit;
-    }
-
-    let safe_dir = make_safe_dir(dir);
-    let inv_dir = 1.0 / safe_dir;
-
-    var stack: array<u32, BVH_STACK_SIZE>;
-    var stack_size: u32 = 1u;
-    stack[0u] = 0u;
-
-    loop {
-        if (stack_size == 0u) {
-            break;
-        }
-        stack_size = stack_size - 1u;
-        let node_index = stack[stack_size];
-        if (node_index >= node_count) {
-            continue;
-        }
-        pixel_metrics.traversal_steps = pixel_metrics.traversal_steps + 1u;
-        let node = bvh_nodes[node_index];
-        let entry = aabb_entry_distance(origin, inv_dir, node.bounds_min.xyz, node.bounds_max.xyz);
-        if (entry >= closest_hit.dist) {
-            continue;
-        }
-
-        if (node.prim_count > 0u) {
-            let start = node.left_first;
-            let end = start + node.prim_count;
-            for (var i = start; i < end; i = i + 1u) {
-                if (i >= primitive_count) {
-                    break;
-                }
-                let hit = intersect_primitive(origin, dir, primitives[i]);
-                if (hit.hit && hit.dist < closest_hit.dist) {
-                    closest_hit = hit;
-                }
-            }
-        } else {
-            let left = node.left_first;
-            let right = node.right_child;
-
-            var left_entry = LARGE_DISTANCE;
-            var right_entry = LARGE_DISTANCE;
-
-            if (left < node_count) {
-                let left_node = bvh_nodes[left];
-                left_entry = aabb_entry_distance(origin, inv_dir, left_node.bounds_min.xyz, left_node.bounds_max.xyz);
-            }
-            if (right < node_count) {
-                let right_node = bvh_nodes[right];
-                right_entry = aabb_entry_distance(origin, inv_dir, right_node.bounds_min.xyz, right_node.bounds_max.xyz);
-            }
-
-            if (left_entry < right_entry) {
-                if (right_entry < closest_hit.dist && stack_size < BVH_STACK_SIZE) {
-                    stack[stack_size] = right;
-                    stack_size = stack_size + 1u;
-                }
-                if (left_entry < closest_hit.dist && stack_size < BVH_STACK_SIZE) {
-                    stack[stack_size] = left;
-                    stack_size = stack_size + 1u;
-                }
-            } else {
-                if (left_entry < closest_hit.dist && stack_size < BVH_STACK_SIZE) {
-                    stack[stack_size] = left;
-                    stack_size = stack_size + 1u;
-                }
-                if (right_entry < closest_hit.dist && stack_size < BVH_STACK_SIZE) {
-                    stack[stack_size] = right;
-                    stack_size = stack_size + 1u;
-                }
-            }
-        }
-    }
-
-    return closest_hit;
+// A miss, for `accel_trace` to start from (see shaders/accel/common.wgsl).
+fn no_hit() -> HitInfo {
+    return HitInfo(LARGE_DISTANCE, vec3<f32>(0.0), vec3<f32>(0.0), false, 0.5, 0.0, 0.0, vec3<f32>(0.0));
 }
 
 fn trace_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     pixel_metrics.ray_traversals = pixel_metrics.ray_traversals + 1u;
-    // One BVH covers every mesh triangle and every sphere.
-    return trace_ray_bvh(origin, dir);
+    // The acceleration structure (shaders/accel/*.wgsl) covers every triangle and sphere.
+    return accel_trace(origin, dir);
 }
 
 // Clamp the luminance of an indirect contribution to suppress fireflies: rare

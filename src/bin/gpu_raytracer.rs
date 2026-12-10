@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
+use rust_raytracer::accel::AccelKind;
 use rust_raytracer::gpu_scene::PixelMetrics;
 use rust_raytracer::heatmap::HeatmapMetric;
 use rust_raytracer::mesh::Mesh;
@@ -23,6 +24,15 @@ struct Cli {
     /// Write a heatmap of a per-pixel statistic to stdout instead of the rendered image
     #[arg(long, value_enum, value_name = "METRIC")]
     heatmap: Option<HeatmapMetric>,
+
+    /// Acceleration structure to trace with
+    #[arg(long, value_enum, value_name = "KIND", default_value_t = AccelKind::default())]
+    accel: AccelKind,
+
+    /// Samples per pixel (lower it for slow acceleration structures, or the GPU driver may
+    /// kill the long-running dispatch)
+    #[arg(long, value_name = "N", default_value_t = 256)]
+    samples: u32,
 }
 
 /// The metric's command-line name, e.g. `traversal-steps`.
@@ -40,7 +50,7 @@ fn main() -> Result<()> {
 /// Image-wide totals aggregated from the per-pixel `PixelMetrics` read back from the GPU.
 #[derive(Debug, Default)]
 struct Metrics {
-    /// Total BVH traversal steps over all pixels.
+    /// Total traversal steps (nodes visited) over all pixels.
     traversal_steps: usize,
     /// Highest per-pixel traversal step count.
     max_traversal_steps_per_pixel: u32,
@@ -96,9 +106,15 @@ async fn run(options: Cli) -> Result<()> {
         width,
         height,
         RenderSettings {
-            samples_per_pixel: 256,
+            samples_per_pixel: options.samples,
             max_bounces: 3,
         },
+        options.accel,
+    );
+    eprintln!(
+        "acceleration structure: {} ({} primitives)",
+        options.accel.label(),
+        scene_data.uniform.resolution[2]
     );
 
     let instance = wgpu::Instance::default();

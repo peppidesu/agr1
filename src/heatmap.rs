@@ -22,7 +22,7 @@ pub const HEATMAP_SHADER: &str = concat!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(clap::ValueEnum))]
 pub enum HeatmapMetric {
-    /// BVH nodes visited
+    /// Acceleration structure nodes visited
     TraversalSteps = 0,
     /// Ray-primitive intersection tests
     IsectChecks = 1,
@@ -43,7 +43,7 @@ impl HeatmapMetric {
     /// Human-readable name, for UI.
     pub fn label(self) -> &'static str {
         match self {
-            Self::TraversalSteps => "BVH traversal steps",
+            Self::TraversalSteps => "Traversal steps (nodes visited)",
             Self::IsectChecks => "Intersection checks",
             Self::RayTraversals => "Rays traced",
             Self::IsectPerTraversal => "Intersection checks per ray",
