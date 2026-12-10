@@ -8,6 +8,8 @@ pub mod sphere;
 pub mod texture;
 pub mod vec3;
 
+pub mod aabb;
+
 // GPU-specific utilities
 pub mod gpu_scene;
 // GPU setup shared by the offline and live renderers

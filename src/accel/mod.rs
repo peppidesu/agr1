@@ -28,7 +28,10 @@
 //! `info`, or add a binding and raise [`crate::raytracer_core::COMPUTE_STORAGE_BUFFERS`].
 
 pub mod bvh;
+pub mod kdtree;
 pub mod linear;
+
+use crate::aabb::Aabb;
 
 use crate::gpu_scene::GpuPrimitive;
 use crate::vec3::Vec3;
@@ -52,6 +55,11 @@ impl BuildPrimitive {
             centroid: (bounds_min + bounds_max) * 0.5,
         }
     }
+
+    /// The primitive's bounds as an [`Aabb`].
+    pub fn bounds(&self) -> Aabb {
+        Aabb::new(self.bounds_min, self.bounds_max)
+    }
 }
 
 /// What a builder produces; uploaded to the GPU as is.
@@ -73,18 +81,21 @@ pub enum AccelKind {
     /// Binary BVH, binned SAH build
     #[default]
     Bvh,
-    /// No acceleration structure: test every primitive (slow)
+    /// Kd tree
+    KdTree,
+    /// No acceleration structure: test every primitive
     Linear,
 }
 
 impl AccelKind {
-    pub const ALL: [AccelKind; 2] = [Self::Bvh, Self::Linear];
+    pub const ALL: [AccelKind; 3] = [Self::Bvh, Self::KdTree, Self::Linear];
 
     /// Human-readable name, for UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Bvh => "BVH (SAH)",
-            Self::Linear => "None (linear scan, slow)",
+            Self::KdTree => "kD-tree (SAH)",
+            Self::Linear => "No acceleration",
         }
     }
 
@@ -92,6 +103,7 @@ impl AccelKind {
     pub fn build(self, primitives: &[BuildPrimitive]) -> AccelData {
         match self {
             Self::Bvh => bvh::build(primitives),
+            Self::KdTree => kdtree::build(primitives),
             Self::Linear => linear::build(primitives),
         }
     }
@@ -100,6 +112,7 @@ impl AccelKind {
     pub fn wgsl(self) -> &'static str {
         match self {
             Self::Bvh => include_str!("../shaders/accel/bvh.wgsl"),
+            Self::KdTree => include_str!("../shaders/accel/kdtree.wgsl"),
             Self::Linear => include_str!("../shaders/accel/linear.wgsl"),
         }
     }
