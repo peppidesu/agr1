@@ -10,8 +10,8 @@
 
 **Run locally:**
 ```bash
-git clone https://github.com/tchauffi/rust-raytracer.git
-cd rust-raytracer
+git clone https://github.com/peppidesu/agr1
+cd agr1
 cargo run --bin live_raytracer --release
 ```
 
