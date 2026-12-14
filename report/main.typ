@@ -15,13 +15,8 @@
 
 = AI disclosure <sec:ai>
 We have used large language models (LLMs) to aid in code implementation, as follows:
-<<<<<<< HEAD
-- Loading GLTF scenes
-- Emissive materials and per-triangle material assignment, to support these GLTF scenes
-=======
 - Loading glTF scenes
 - Emissive materials and per-triangle material assignment, to support these glTF scenes
->>>>>>> a7fd761 (report progress)
 - Fixed several rendering inaccuracies (double srgb tonemapping, backfaces rendered incorrectly)
 - Refactoring the code to encapsulate the BVH logic for easier implementation of the other acceleration structures
 - Script for quickly generating repeatable experiment data
