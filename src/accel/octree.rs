@@ -20,7 +20,7 @@ struct MortonPrimitive {
 
 // The node struct
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuOctreeNode {
     pub min: [f32; 4],
     pub max: [f32; 4],
@@ -52,11 +52,6 @@ pub fn build(primitives: &[BuildPrimitive]) -> AccelData {
         morton_primitives.len(),
         0,
     );
-
-    let printdata = &bounds;
-    let num_leaves = nodes.iter().filter(|n| n.primitive_count > 0).count();
-    eprintln!("nodes: {}, leaves: {}, primitives: {}, o_primitives: {}, data: {:?}",
-              nodes.len(), num_leaves, primitives.len(), ordered_primitives.len(), printdata);
 
     AccelData {
         primitives: ordered_primitives,

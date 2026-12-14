@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the BVH and kD-tree on one scene from several camera angles.
+"""Compare the BVH, kD-tree and octree on one scene from several camera angles.
 
 Renders every camera with every acceleration structure using `gpu_raytracer`, then
 writes to the output directory:
@@ -39,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "release" / "gpu_raytracer"
 
-ACCELS = ["bvh", "kd-tree"]
+ACCELS = ["bvh", "kd-tree", "octree"]
 
 # Camera position and target in the glTF file's own coordinates; None = the file's camera.
 # These are for data/bathroom_extended.gltf (same geometry and camera as bathroom_core.gltf,

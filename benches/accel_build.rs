@@ -1,4 +1,4 @@
-//! Construction time of the BVH and kD-tree builders.
+//! Construction time of the BVH, kD-tree and octree builders.
 //!
 //! Only `AccelKind::build` is timed; scene loading and primitive generation happen once,
 //! up front. Scenes from `data/` that are missing (or still Git LFS pointers) are skipped.
@@ -18,7 +18,7 @@ use rust_raytracer::mesh::Mesh;
 use rust_raytracer::raytracer_core::DefaultScene;
 use rust_raytracer::vec3::Vec3;
 
-const KINDS: [AccelKind; 2] = [AccelKind::Bvh, AccelKind::KdTree];
+const KINDS: [AccelKind; 3] = [AccelKind::Bvh, AccelKind::KdTree, AccelKind::Octree];
 
 /// Scenes at or above this many primitives get fewer samples, so a run stays bounded.
 const LARGE_SCENE: usize = 20_000;

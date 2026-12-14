@@ -99,7 +99,7 @@ impl AccelKind {
             Self::Bvh => "BVH (SAH)",
             Self::KdTree => "kD-tree (SAH)",
             Self::Linear => "No acceleration",
-            Self::Octree => "Octree (SAH)",
+            Self::Octree => "Octree",
         }
     }
 
