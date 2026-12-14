@@ -59,7 +59,16 @@
           TYPST_FONT_PATHS = pkgs.lib.concatMapStringsSep ":" (f: "${f}/share/fonts") typstFonts;
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+
+          # git-lfs on PATH is not enough: git only runs it through the `filter.lfs.*`
+          # config that `git lfs install` writes. Write it to this repo's .git/config
+          # (idempotent), so pointer files in data/ get checked out as the real files.
+          shellHook = ''
+            if git rev-parse --git-dir >/dev/null 2>&1; then
+              git lfs install --local >/dev/null
+            fi
+          '';
+        } //pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
         });
 

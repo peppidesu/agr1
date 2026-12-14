@@ -5,22 +5,33 @@ Renders every camera with every acceleration structure using `gpu_raytracer`, th
 writes to the output directory:
 
 - `results.csv` and `summary.md`: per-ray traversal/intersection statistics, build and
-  trace times, and the kD-tree / BVH ratio per camera;
+  trace times (also per ray), and each structure's ratio to the BVH per camera;
 - `<camera>_<accel>.png`: the render;
-- `heatmaps/<camera>_<accel>_<metric>.png`: a heatmap of each per-pixel metric, and
-  `heatmaps/<camera>_<metric>.png` with BVH (left) and kD-tree (right) side by side.
+- `heatmaps/<camera>.png`: the figure for the report. One column per acceleration
+  structure (in `--accels` order), one row per quantity:
+  traversal steps (top) and intersection tests (bottom), per ray;
+- `heatmaps/<camera>_<accel>_<quantity>.png`: the figure's cells on their own;
+- `heatmaps/legend.png`: the colour key (primary along x, bounced along y, 0 at the
+  bottom left).
 
-The heatmaps come from the metrics each render already collects (no extra renders). Both
-structures' heatmaps for a camera and metric share one colour scale, so they can be
-compared directly: black is 0, pale yellow is the scale's top (the 99.5th percentile of
-both structures' pixels; brighter pixels clip). The scales are listed in `summary.md`.
+Each heatmap shows primary (camera) and bounced rays at once: primary in blue, bounced in
+orange, added together, so a pixel high in both is white and one low in both is black.
+The heatmaps come from the metrics each render already collects (no extra renders). The
+structures share one colour scale per camera and metric, so they can be compared
+directly: full intensity is the scale's top (the 99.5th percentile of their pixels;
+brighter pixels clip). The scales are listed in `summary.md` and `scales.csv` (the
+bottom of every scale is 0).
 
-Both structures trace the same camera rays with the same random seed; bounced paths can
-diverge slightly where the two find a hit at a marginally different distance, so bounced
+No acceleration (`--accel linear`) is left out: on the bathroom (592k primitives) a
+single GPU job of it outlasts the driver's timeout and the device is lost.
+
+All structures trace the same camera rays with the same random seed; bounced paths can
+diverge slightly where two find a hit at a marginally different distance, so bounced
 ray counts may differ by a tiny fraction. Per-ray numbers are what to compare.
 
-    scripts/compare_accel.py                        # bathroom, 512 spp, 8 bounces, no sky
+    scripts/compare_accel.py                        # bathroom, 256 spp, 7 bounces, no sky
     scripts/compare_accel.py --cameras file window  # a subset of the cameras
+    scripts/compare_accel.py --accels bvh octree    # a subset of the structures
     scripts/compare_accel.py --samples 16           # quick check
 """
 
@@ -40,6 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "release" / "gpu_raytracer"
 
 ACCELS = ["bvh", "kd-tree", "octree"]
+BASELINE = "bvh"  # the summary's ratios are relative to this one
 
 # Camera position and target in the glTF file's own coordinates; None = the file's camera.
 # These are for data/bathroom_extended.gltf (same geometry and camera as bathroom_core.gltf,
@@ -63,9 +75,11 @@ COLUMNS = [
     "camera", "accel", "build_ms", "trace_s",
     "primary_rays", "primary_steps", "primary_isects",
     "bounce_rays", "bounce_steps", "bounce_isects",
+    "ns_per_ray",
 ]
 # Columns compared between the structures in the summary (lower is better for all).
-COMPARED = ["build_ms", "trace_s", "primary_steps", "primary_isects", "bounce_steps", "bounce_isects"]
+COMPARED = ["build_ms", "trace_s", "ns_per_ray",
+            "primary_steps", "primary_isects", "bounce_steps", "bounce_isects"]
 
 # Heatmap metrics: name -> (index of the count, index of the ray count) in a `PixelMetrics`
 # record (see `--metrics-out` in src/bin/gpu_raytracer.rs). Names match `--heatmap`.
@@ -76,34 +90,17 @@ METRICS = {
     "bounce-isect-checks": (4, 5),
 }
 SCALE_PERCENTILE = 99.5
-# The colormap of src/shaders/heatmap.wgsl (inferno-style, sRGB).
-COLORMAP_STOPS = [
-    (0.001, 0.000, 0.014),
-    (0.122, 0.047, 0.283),
-    (0.341, 0.062, 0.429),
-    (0.576, 0.148, 0.404),
-    (0.798, 0.239, 0.298),
-    (0.969, 0.490, 0.082),
-    (0.988, 1.000, 0.645),
-]
-SIDE_BY_SIDE_GAP = 16  # pixels of white between the two heatmaps
-
-
-def colormap_lut() -> list[bytes]:
-    """256 RGB entries sampled from COLORMAP_STOPS."""
-    lut = []
-    segments = len(COLORMAP_STOPS) - 1
-    for i in range(256):
-        scaled = i / 255 * segments
-        lo = min(int(scaled), segments - 1)
-        f = scaled - lo
-        a, b = COLORMAP_STOPS[lo], COLORMAP_STOPS[lo + 1]
-        lut.append(bytes(round(255 * (x + (y - x) * f)) for x, y in zip(a, b)))
-    return lut
-
-
-LUT = colormap_lut()
-
+# The quantities shown, each as a (primary, bounced) pair of METRICS.
+QUANTITIES = {
+    "traversal-steps": ("primary-traversal-steps", "bounce-traversal-steps"),
+    "isect-checks": ("primary-isect-checks", "bounce-isect-checks"),
+}
+# Colours of primary and bounced rays at the top of their scale; complementary, so where
+# both are at the top the sum is white. Blue/orange stays apart for colour-blind readers.
+PRIMARY_COLOR = (0.0, 0.45, 1.0)
+BOUNCE_COLOR = (1.0, 0.55, 0.0)
+GAP = 16  # pixels of white between the cells of a figure
+LEGEND_SIZE = 256
 
 def write_png(path: Path, width: int, height: int, rgb: bytes) -> None:
     """Writes 8-bit RGB pixels (rows top to bottom) as a PNG, using only the stdlib."""
@@ -153,11 +150,47 @@ def percentile(values: list[float], pct: float) -> float:
     return nonzero[min(len(nonzero) - 1, int(len(nonzero) * pct / 100))]
 
 
-def colorize(values: list[float], scale: float) -> bytes:
-    if scale <= 0.0:
-        return LUT[0] * len(values)
-    k = 255 / scale
-    return b"".join(LUT[min(255, int(v * k))] for v in values)
+def two_tone(primary: list[float], bounce: list[float], primary_scale: float,
+             bounce_scale: float) -> bytes:
+    """RGB pixels: primary values in PRIMARY_COLOR plus bounced values in BOUNCE_COLOR,
+    each normalized to its scale (clipped at 1)."""
+    kp = 1.0 / primary_scale if primary_scale > 0.0 else 0.0
+    kb = 1.0 / bounce_scale if bounce_scale > 0.0 else 0.0
+    pr, pg, pb = PRIMARY_COLOR
+    br, bg, bb = BOUNCE_COLOR
+    out = bytearray(3 * len(primary))
+    for i, (p, b) in enumerate(zip(primary, bounce)):
+        p = min(1.0, p * kp)
+        b = min(1.0, b * kb)
+        out[3 * i] = min(255, int(255 * (p * pr + b * br)))
+        out[3 * i + 1] = min(255, int(255 * (p * pg + b * bg)))
+        out[3 * i + 2] = min(255, int(255 * (p * pb + b * bb)))
+    return bytes(out)
+
+
+def write_legend(path: Path) -> None:
+    """The colour key: primary 0..1 along x, bounced 0..1 along y (0 at the bottom left)."""
+    n = LEGEND_SIZE
+    ramp = [x / (n - 1) for x in range(n)]
+    rows = [two_tone(ramp, [1.0 - y / (n - 1)] * n, 1.0, 1.0) for y in range(n)]
+    write_png(path, n, n, b"".join(rows))
+
+
+def grid(cells: list[list[bytes]], width: int, height: int) -> tuple[int, int, bytes]:
+    """Lays out equally sized RGB images in rows and columns with white gaps."""
+    cols = len(cells[0])
+    full_w = cols * width + (cols - 1) * GAP
+    gap = b"\xff" * (GAP * 3)
+    blank_row = b"\xff" * (full_w * 3)
+    stride = width * 3
+    rows = []
+    for r_index, row in enumerate(cells):
+        if r_index:
+            rows.extend([blank_row] * GAP)
+        for y in range(height):
+            rows.append(gap.join(img[y * stride : (y + 1) * stride] for img in row))
+    full_h = len(cells) * height + (len(cells) - 1) * GAP
+    return full_w, full_h, b"".join(rows)
 
 
 def parse_stats(log: str) -> dict:
@@ -250,30 +283,29 @@ def write_heatmaps(out: Path, camera: str, metrics_files: dict[str, Path]) -> di
     """Writes the heatmaps of one camera; returns the colour scale's top per metric."""
     heat_dir = out / "heatmaps"
     heat_dir.mkdir(exist_ok=True)
+    write_legend(heat_dir / "legend.png")
     loaded = {accel: read_metrics(path) for accel, path in metrics_files.items()}
     width, height, _ = next(iter(loaded.values()))
-    scales = {}
+    accels = list(loaded)
+
+    scales: dict[str, float] = {}
+    values: dict[tuple[str, str], list[float]] = {}
     for metric in METRICS:
-        values = {accel: per_ray(pixels, metric) for accel, (_, _, pixels) in loaded.items()}
-        scale = percentile([v for vs in values.values() for v in vs], SCALE_PERCENTILE)
-        scales[metric] = scale
-        images = {}
-        for accel in ACCELS:
-            if accel not in values:
-                continue
-            images[accel] = colorize(values[accel], scale)
-            write_png(heat_dir / f"{camera}_{accel}_{metric}.png", width, height, images[accel])
-        if all(a in images for a in ACCELS):
-            gap = b"\xff" * (SIDE_BY_SIDE_GAP * 3)
-            stride = width * 3
-            rows = (
-                images[ACCELS[0]][y * stride : (y + 1) * stride]
-                + gap
-                + images[ACCELS[1]][y * stride : (y + 1) * stride]
-                for y in range(height)
-            )
-            write_png(heat_dir / f"{camera}_{metric}.png",
-                      2 * width + SIDE_BY_SIDE_GAP, height, b"".join(rows))
+        for accel, (_, _, pixels) in loaded.items():
+            values[(accel, metric)] = per_ray(pixels, metric)
+        scales[metric] = percentile([v for a in accels for v in values[(a, metric)]],
+                                    SCALE_PERCENTILE)
+
+    cells: dict[tuple[str, str], bytes] = {}
+    for quantity, (primary, bounce) in QUANTITIES.items():
+        for accel in accels:
+            cell = two_tone(values[(accel, primary)], values[(accel, bounce)],
+                            scales[primary], scales[bounce])
+            cells[(accel, quantity)] = cell
+            write_png(heat_dir / f"{camera}_{accel}_{quantity}.png", width, height, cell)
+
+    rows = [[cells[(a, q)] for a in accels] for q in QUANTITIES]
+    write_png(heat_dir / f"{camera}.png", *grid(rows, width, height))
     return scales
 
 
@@ -282,11 +314,13 @@ def fmt(value) -> str:
 
 
 def write_summary(rows: list[dict], scales: dict[str, dict[str, float]], path: Path, args) -> str:
+    accels = [a for a in ACCELS if a in args.accels]
     lines = [
-        f"# BVH vs kD-tree: {args.scene.name}",
+        f"# Acceleration structures: {args.scene.name}",
         "",
         f"{args.samples} spp, {args.bounces} bounces, sky {'on' if args.sky else 'off'}. "
-        "Steps/isects are per ray; ratio is kD-tree / BVH (< 1: kD-tree is better).",
+        "Steps/isects are per ray; `ns_per_ray` is trace time per traced ray. "
+        f"Each ratio row is that structure / {BASELINE} (< 1: better than {BASELINE}).",
         "",
         "| camera | accel | " + " | ".join(COMPARED) + " |",
         "|---|---|" + "---:|" * len(COMPARED),
@@ -294,22 +328,28 @@ def write_summary(rows: list[dict], scales: dict[str, dict[str, float]], path: P
     by_camera: dict[str, dict[str, dict]] = {}
     for row in rows:
         by_camera.setdefault(row["camera"], {})[row["accel"]] = row
-    for camera, accels in by_camera.items():
-        for accel in ACCELS:
-            if accel in accels:
-                row = accels[accel]
+    for camera, results in by_camera.items():
+        for accel in accels:
+            if accel in results:
+                row = results[accel]
                 lines.append(f"| {camera} | {accel} | " + " | ".join(fmt(row[c]) for c in COMPARED) + " |")
-        if all(a in accels for a in ACCELS):
-            bvh, kd = accels["bvh"], accels["kd-tree"]
-            ratios = [kd[c] / bvh[c] if bvh[c] else float("nan") for c in COMPARED]
-            lines.append(f"| {camera} | **ratio** | " + " | ".join(f"**{r:.2f}**" for r in ratios) + " |")
+        base = results.get(BASELINE)
+        if base is None:
+            continue
+        for accel in accels:
+            if accel == BASELINE or accel not in results:
+                continue
+            row = results[accel]
+            ratios = [row[c] / base[c] if base[c] else float("nan") for c in COMPARED]
+            lines.append(f"| {camera} | **{accel} / {BASELINE}** | "
+                         + " | ".join(f"**{r:.3g}**" for r in ratios) + " |")
 
     lines += [
         "",
         "## Heatmap scales",
         "",
-        f"Top of each heatmap's colour scale (per ray, {SCALE_PERCENTILE}th percentile of both "
-        "structures' pixels); the BVH and kD-tree heatmaps of a camera share it.",
+        f"Top of each heatmap's colour scale (per ray, {SCALE_PERCENTILE}th percentile of all "
+        "structures' pixels); the structures' heatmaps of a camera share it.",
         "",
         "| camera | " + " | ".join(METRICS) + " |",
         "|---|" + "---:|" * len(METRICS),
@@ -330,6 +370,8 @@ def main() -> int:
     parser.add_argument("--sky", action="store_true", help="keep the environment map (off by default)")
     parser.add_argument("--fov", type=float, default=55.0, help="vertical FOV of the custom cameras")
     parser.add_argument("--cameras", nargs="+", choices=list(CAMERAS), default=list(CAMERAS))
+    parser.add_argument("--accels", nargs="+", choices=ACCELS, default=list(ACCELS),
+                        help="acceleration structures to compare (default: all)")
     parser.add_argument("--keep-metrics", action="store_true",
                         help="keep the raw per-pixel metrics files (*.pxm, ~46 MB each at 1600x1200)")
     parser.add_argument("--out", type=Path, default=None,
@@ -343,12 +385,13 @@ def main() -> int:
 
     rows = []
     scales = {}
-    total = len(args.cameras) * len(ACCELS)
+    accels = [a for a in ACCELS if a in args.accels]
+    total = len(args.cameras) * len(accels)
     index = 0
     for camera_name in args.cameras:
         camera = CAMERAS[camera_name]
         metrics_files = {}
-        for accel in ACCELS:
+        for accel in accels:
             index += 1
             stem = f"{camera_name}_{accel}"
             print(f"\n=== [{index}/{total}] {camera_name} / {accel} ===", flush=True)
@@ -356,6 +399,8 @@ def main() -> int:
             log = render(args, camera, accel, out / f"{stem}.png", metrics_files[accel])
             (out / f"{stem}.log").write_text(log)
             stats = parse_stats(log)
+            rays = stats["primary_rays"] + stats["bounce_rays"]
+            stats["ns_per_ray"] = stats["trace_s"] * 1e9 / rays if rays else float("nan")
             rows.append({"camera": camera_name, "accel": accel, **stats})
         print(f"\n=== heatmaps for {camera_name} ===", flush=True)
         scales[camera_name] = write_heatmaps(out, camera_name, metrics_files)
@@ -367,6 +412,11 @@ def main() -> int:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+    with open(out / "scales.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["camera", *METRICS])
+        for camera_name, metric_scales in scales.items():
+            writer.writerow([camera_name, *(metric_scales[m] for m in METRICS)])
     print()
     print(write_summary(rows, scales, out / "summary.md", args))
     print(f"results in {out}")

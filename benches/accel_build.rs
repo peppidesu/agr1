@@ -93,9 +93,10 @@ fn accel_build(c: &mut Criterion) {
     for (name, primitives) in load_scenes() {
         let mut group = c.benchmark_group(format!("accel_build/{name}"));
         group.throughput(Throughput::Elements(primitives.len() as u64));
+        group.measurement_time(Duration::from_secs(20));
         if primitives.len() >= LARGE_SCENE {
-            group.sample_size(10);
-            group.measurement_time(Duration::from_secs(50));
+            group.sample_size(20);
+            group.measurement_time(Duration::from_secs(100));
         }
         for kind in KINDS {
             group.bench_with_input(

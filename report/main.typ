@@ -8,6 +8,15 @@
     (name: "Kevin Roos", affiliation: [Utrecht University], email: "5851548"),
   ),
   conference: [Advanced Graphics, 2026],
+  teaser: [
+    #figure(
+      image("figures/hero.png", width: 65%),
+      caption: [
+        The bathroom scene (592,188 primitives) rendered with our raytracer at 2048 samples
+        per pixel and up to 8 bounces, lit only by its emissive surfaces.
+      ],
+    ) <fig:hero>
+  ],
   abstract: [
     Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used #link("https://github.com/tchauffi/rust-raytracer", `rust-raytracer`) by #cite(<original_raytracer>, form:"author") as our starting point for implementation. We used construction time, traversal steps and intersection checks. We found that our implementations of kD-trees and octrees result in lower frames per second than BVH, but kD-trees has a big difference in construction speed, at least partly because of an unoptimal algorithm.
   ],
@@ -43,9 +52,9 @@ We fixed both bugs, added several command-line options to the headless renderer 
 == kD-tree <sec:kd-tree>
 Our kD-tree follows the approach described in chapter 4.4 @pharr2018pbrt. It utilizes a compact representation where each node only takes up 16 bytes, and nodes with multiple primitives index into a table of indices that then index to the primitives buffer. This way of storing the kD-tree without pointers is particularly beneficial on the GPU, where dynamically sized nodes and pointers are problematic and uploading data is often a bottleneck.
 
-The construction algorithm uses an SAH algorithm for deciding the split planes. Unlike the binned SAH approach used by BVH construction, we consider both edges of every primitive's bounding box along each axis as split candidates, and selects the split with the lowest SAH cost. Because the candidate edges are recomputed and re-sorted at every node, this construction is $O(n^2)$, considerably slower than the $O(n log n)$ BVH algorithm. There exists a faster algorithm by #cite(<wald2006kdtree>, form: "prose") that is $O(n log n)$ that we did not end up implementing. The `ray_kdtree` crate implements this faster algorithm, but it does not expose the resulting tree structure, which makes it unusable for uploading to the GPU.
+The construction algorithm uses an SAH algorithm for deciding the split planes. Unlike the binned SAH approach used by BVH construction, we consider both edges of every primitive's bounding box along each axis as split candidates, and selects the split with the lowest SAH cost.
 
-kD-trees also immediately present a downside in how well they can be represented in memory. Primitives may belong to multiple leaf nodes, unlike in a BVH. This means there is no ordering of primitives where each leaf node's children are contiguous in memory, unless we accept duplicating primitives or use a seperate indexing table like we do here.
+One immediate downside of kD-trees is that primitives may belong to multiple leaf nodes, unlike in a BVH. This means there is no ordering of primitives where each leaf node's children are contiguous in memory, unless we accept duplicating primitives or use a seperate indexing table like we do here.
 
 == Octree <sec:octree>
 We also implemented an octree acceleration structure. In an octree, the bounding boxes are recursively subdivided into 8 segments (like a 2x2x2 Rubiks cube). Each leaf node is supposed to have very few primitives - we chose a maximum of four primitives per leaf. By subdividing the bounding box in this way, the renderer does not look at primitives that are not in nodes visited by the ray, reducing the number of intersection tests.
@@ -59,10 +68,10 @@ To compare the acceleration structures independently of hardware and implementat
 
 We did not end up comparing the execution time of different renders, which makes it difficult to quantify gains that do not show up in these counts, such as those from cache-optimized data representation.
 
-= Results <sec:results>
+= Results and discussion <sec:results>
 // Todo: add actual metrics
 == Acceleration structure build times <sec:acceleration_structure_build_times>
-This table shows the average build time of each acceleration structure before its sent to the shader. For the random_Xk scenes, it generates Xk random triangles per sample. For each acceleration structure, we took 100 samples for random_8k, random_16k and bunny; for the others we took 10 samples.
+This table shows the average build time of each acceleration structure before its sent to the shader. For the random_Xk scenes, it generates $X times 1000$ random triangles per sample. For each acceleration structure, we took 100 samples for random_8k, random_16k and bunny; for the others we took 10 samples.
 \
 \
 _This build data was collected on a device with an AMD Ryzen 5800H CPU and an AMD RX 6500M dGPU running Windows 11 26H2._
@@ -87,28 +96,68 @@ _This build data was collected on a device with an AMD Ryzen 5800H CPU and an AM
   caption: [Acceleration structure builder build times (in ms)],
 ) <tab:acceleration_structure_build_times>
 
-==
+Octree construction is the clear winner here, being around 3-5x faster than BVH construction. kD-tree construction on the contrary is painfully slow.
+
+The latter can be explained by the naive construction method used. Because the candidate edges are recomputed and re-sorted at every node, the construction ends up being $O(n log^2 n)$, considerably slower than the $O(n log n)$ BVH algorithm. There exists a faster algorithm by #cite(<wald2006kdtree>, form: "prose") that is $O(n log n)$, and @pharr2018pbrt also cites this in the further reading section of chapter 4. Even then, it also points out that in general, kD-tree construction is much slower than BVH construction, especially when "perfect splits" are used.
+
+== Traversal, intersection tests and trace time
+#let results = csv("data/accel_results.csv", row-type: dictionary)
+#let accel-name = ("bvh": [BVH], "kd-tree": [kD-tree], "octree": [Octree])
+#let camera-name = ("file": [Default], "top": [Top], "window": [Window])
+// Fixed number of decimals, so the columns line up (31.0, not 31).
+#let fmt(value, digits: 1) = {
+  let scaled = str(int(calc.round(float(value) * calc.pow(10, digits))))
+  let padded = "0" * calc.max(0, digits + 1 - scaled.len()) + scaled
+  padded.slice(0, padded.len() - digits) + "." + padded.slice(padded.len() - digits)
+}
 
 #figure(
+  placement: auto,
+  scope: "parent",
   table(
-    columns: 3,
-    align: (left, right, right),
+    columns: 8,
+    align: (left, left) + (right,) * 6,
     table.hline(),
-    table.header[*Scene*][*Build (ms)*][*Render (s)*],
+    table.header(
+      table.cell(rowspan: 2, align: bottom)[*Camera*],
+      table.cell(rowspan: 2, align: bottom)[*Structure*],
+      table.cell(colspan: 2, align: center)[*Trace time*],
+      table.cell(colspan: 2, align: center)[*Primary rays*],
+      table.cell(colspan: 2, align: center)[*Bounced rays*],
+      [*Total (s)*], [*Per ray (ns)*],
+      [*Steps*], [*Tests*],
+      [*Steps*], [*Tests*],
+    ),
     table.hline(stroke: 0.5pt),
-    [Cornell box], [1.2], [4.8],
-    [Bathroom], [38.0], [61.3],
+    ..results.enumerate().map(((i, row)) => {
+      let first = i == 0 or results.at(i - 1).camera != row.camera
+      (
+        if first { table.cell(rowspan: 3, camera-name.at(row.camera, default: row.camera)) },
+        accel-name.at(row.accel, default: row.accel),
+        fmt(row.trace_s), fmt(row.ns_per_ray, digits: 2),
+        fmt(row.primary_steps), fmt(row.primary_isects),
+        fmt(row.bounce_steps), fmt(row.bounce_isects),
+      ).filter(c => c != none)
+    }).flatten(),
     table.hline(),
   ),
-  caption: [Acceleration structure build and render times.],
-) <tab:timings>
+  caption: [
+    Bathroom scene (592k triangles) rendered from 3 camera angles. `Steps` are
+    traversal steps (nodes visited) per ray, `Isects` are ray-primitive intersection tests
+    per ray. Time per ray = total trace time / every traced ray. Samples = 256, Max bounces = 7.
 
+  ],
+) <tab:trace_results>
+
+The tracing metrics gathered for each acceleration structure are shown in @tab:trace_results. It's immediately evident that kD-tree performed the worst overall, being about twice as slow as BVH and requiring up to 11 times more intersections tests per ray. Octree performed about 50% worse, but it instead required more traversal steps, and actually needed consistently less intersection tests per ray than BVH did, by up to 2 times.
+
+Further experimentation with kD-trees revealed that there is still a lot to improve on the current algorithm for kD-tree construction, both in terms of construction speed as well as the quality of the resulting tree. @pharr2018pbrt again points at several other sources for this. For example, one contributor seems to be that big primitives end up in many leaf nodes, resulting in a lot of duplicate checks. @choi2013kdtree attempts to remedy this by storing big primitives in interior nodes instead.
+
+The octree implementation could also have gained most of its speedup from the bounding boxes at each level in the tree, which basically turns it into an 8-wide BVH with median splits on all 3 axes. It would be more fitting to view it as such than as a traditional octree.
 
 
 = Conclusion <sec:conclusion>
-
-== Build times <sec:build_times>
-If we look at the acceleration build times in #ref(<tab:acceleration_structure_build_times>), we see that octree is the clear winner, followed by BVH and kD-tree.
+Out of our 3 implementations, BVH is definitely the most practical, with octree showing potential as a solution for situations where construction of a BVH would be too expensive. kD-tree fails to compete in any category due to the naive reference implementation used.
 
 = Work division <sec:work_division>
 - Pepijn: refactored code from original raytracer, implemented kD-tree, worked on the report.
@@ -171,3 +220,79 @@ We added some images here that show the heatmaps of the amount of traversal step
   image("images/octree_ITpBR.png", width: 80%),
   caption: [Octree: Intersection Tests per Bounced Ray],
 ) <fig:octree_ITpBR>
+
+== Appendix B: Heatmaps <app:b>
+Below are the heatmaps of one of the renders.
+
+// Top of each heatmap colour scale (the bottom is 0), from the `scales.csv` that
+// `scripts/compare_accel.py` writes next to `results.csv`.
+#let heatmap-scale = (
+  csv("data/heatmap_scales.csv", row-type: dictionary).find(row => row.camera == "file")
+)
+
+#figure(
+  placement: auto,
+  scope: "parent",
+  layout(size => {
+    let label(body) = text(size: 8pt, body)
+    let label-width = 1em
+    let key-width = 3.6cm
+    let gutter = 0.6em
+    // The image is two rows of three 4:3 panels: 2416 x 1208 px, so half as tall as wide.
+    let image-width = size.width - label-width - key-width - 2 * gutter
+    let image-height = image-width / 2
+    grid(
+      columns: (label-width, image-width, key-width),
+      column-gutter: gutter,
+      row-gutter: 0.4em,
+      align: center + horizon,
+      // Column titles over the three panels of the image.
+      [], grid(columns: (1fr,) * 3, label[BVH], label[kD-tree], label[Octree]), [],
+      // Row titles beside the two rows of the image.
+      grid(
+        rows: (image-height / 2,) * 2,
+        align: center + horizon,
+        rotate(-90deg, reflow: true, label[Traversal steps]),
+        rotate(-90deg, reflow: true, label[Intersection tests]),
+      ),
+      image("figures/heatmaps_file.png", width: image-width),
+      // Colour key (primary along x, bounced along y), with each scale's range below it.
+      {
+        let small(body) = text(size: 7pt, body)
+        let key-size = 1.8cm
+        let range(metric) = small[0--#heatmap-scale.at(metric)]
+        stack(
+          dir: ttb,
+          spacing: 0.8em,
+          grid(
+            columns: (auto, key-size),
+            column-gutter: 0.3em,
+            row-gutter: 0.3em,
+            align: center + horizon,
+            rotate(-90deg, reflow: true, label[Bounced $->$]),
+            image("figures/heatmap_legend.png", width: key-size),
+            [], label[Primary $->$],
+          ),
+          table(
+            columns: 3,
+            stroke: none,
+            inset: (x: 0.3em, y: 0.2em),
+            align: (left, right, right),
+            table.header([], small[*Steps*], small[*Tests*]),
+            table.hline(stroke: 0.4pt),
+            small[Primary], range("primary-traversal-steps"), range("primary-isect-checks"),
+            small[Bounced], range("bounce-traversal-steps"), range("bounce-isect-checks"),
+          ),
+        )
+      },
+    )
+  }),
+  caption: [
+    Per-pixel heatmaps of the default camera of #ref(<tab:trace_results>). Each heatmap
+    shows primary rays in blue and bounced rays in orange, added together: a pixel that
+    is high in both is white, one that is low in both is black. All three structures share
+    one colour scale per quantity, running from 0 to the 99.5th percentile over all three
+    structures' pixels; the table under the key on the right
+    gives each scale's range, in traversal steps and intersection tests per ray. Brighter pixels are clipped.
+  ],
+) <fig:heatmaps>

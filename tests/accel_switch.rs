@@ -16,8 +16,8 @@ use rust_raytracer::raytracer_core::{
 use rust_raytracer::sphere::Sphere;
 use rust_raytracer::vec3::Vec3;
 
-const WIDTH: u32 = 64;
-const HEIGHT: u32 = 48;
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 480;
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
@@ -100,8 +100,8 @@ fn switching_accel_renders_the_same_image() {
     };
     let scene = scene();
     let settings = RenderSettings {
-        samples_per_pixel: 2,
-        max_bounces: 2,
+        samples_per_pixel: 4,
+        max_bounces: 6,
     };
     let mut data = GpuSceneData::new(&scene, WIDTH, HEIGHT, settings, AccelKind::default());
     let environment = [128u8, 160, 200];

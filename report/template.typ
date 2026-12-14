@@ -36,6 +36,7 @@
   ccs: none, // content, e.g. [*Computing methodologies* → Ray tracing.]
   keywords: (), // array of strings
   conference: none, // e.g. [AGR '26, December 2026, Somewhere]
+  teaser: none, // content, e.g. a figure; full width under the authors (acmart's teaserfigure)
   page-numbers: true,
   font-size: 9pt,
   body,
@@ -128,6 +129,11 @@
     if subtitle != none { linebreak(); v(0.2em); text(font: sans, size: 12pt, subtitle) }
     v(1.4em)
     author-grid(authors)
+    if teaser != none {
+      v(1.4em)
+      set par(justify: true)
+      teaser
+    }
   })
 
   // Front matter in the first column.
