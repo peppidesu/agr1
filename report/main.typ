@@ -7,7 +7,7 @@
     (name: "Pepijn Bakker", affiliation: [Utrecht University], email: "2024713"),
     (name: "Kevin Roos", affiliation: [Utrecht University], email: "5851548"),
   ),
-  conference: [Advanced Graphics, 2026],
+  conference: [Advanced Graphics (INFOMAGR), 2026-2027],
   teaser: [
     #figure(
       image("figures/hero.png", width: 65%),
@@ -35,11 +35,11 @@ We have used large language models (LLMs) to aid in code implementation, as foll
 
 We also used it to create a Typst template for this report. This report, kD-tree/octree construction and traversal, and metric collection in the shader, were all done by hand, using AI only as an advisory tool and to aid in research.
 
-= Introduction <sec:intro>
-
 = Methods <sec:methods>
 
-We decided to use `rust-raytracer` by Thibaut Chauffier as a baseline implementation. This already had a working Bounded Volume Hierarchy (BVH) implementation that we could test against. The BVH is built top-down using the binned surface area heuristic (SAH) with 12 bins, where each triangle is assigned to a bin based on its centroid.
+We decided to use #link("https://github.com/tchauffi/rust-raytracer", `rust-raytracer`) by #cite(<original_raytracer>, form:"prose") as a baseline implementation. That means our codebase uses Rust for creating the acceleration structure and WGSL for executing the raytracer on the GPU.
+
+This repository already had a working Bounded Volume Hierarchy (BVH) implementation that we could test against. The BVH is built top-down using the binned surface area heuristic (SAH) with 12 bins, where each triangle is assigned to a bin based on its centroid.
 
 However, the BVH was constructed per mesh, and since the renderer only ever loaded a single mesh, it was never designed to handle a scene made up of multiple objects. We changed this so that a single global BVH is built over all triangles in the scene, which makes it directly comparable to the other acceleration structures.
 
