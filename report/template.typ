@@ -140,3 +140,9 @@
 
   body
 }
+
+#let appendix(body) = {
+  set heading(numbering: none, supplement: [Appendix])
+  counter(heading).update(0)
+  body
+}

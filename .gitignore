@@ -5,3 +5,4 @@
 /out
 /report/*.pdf
 /report/build
+*.ppm

@@ -1,4 +1,4 @@
-#import "template.typ": acmart
+#import "template.typ": acmart, appendix
 
 #show: acmart.with(
   title: [Comparison of Acceleration Structures in Raytracing],
@@ -111,3 +111,57 @@ _This build data was collected on a device with an AMD Ryzen 5800H CPU and an AM
 If we look at the acceleration build times in #ref(<tab:acceleration_structure_build_times>), we see that octree is the clear winner, followed by BVH and kD-tree.
 
 #bibliography("refs.bib")
+
+#show: appendix
+== Appendix A: Images <app:a>
+
+#figure(
+  image("images/BVH_TSpPR.png", width: 80%),
+  caption: [BVH: Traversal Steps per Primary Ray],
+) <fig:BVH_TSpPR>
+#figure(
+  image("images/BVH_TSpBR.png", width: 80%),
+  caption: [BVH: Traversal Steps per Bounced Ray],
+) <fig:BVH_TSpBR>
+#figure(
+  image("images/BVH_ITpPR.png", width: 80%),
+  caption: [BVH: Intersection Tests per Primary Ray],
+) <fig:BVH_ITpPR>
+#figure(
+  image("images/BVH_ITpBR.png", width: 80%),
+  caption: [BVH: Intersection Tests per Bounced Ray],
+) <fig:BVH_ITpBR>
+
+#figure(
+  image("images/kD-tree_TSpPR.png", width: 80%),
+  caption: [kD-tree: Traversal Steps per Primary Ray],
+) <fig:kD-tree_TSpPR>
+#figure(
+  image("images/kD-tree_TSpBR.png", width: 80%),
+  caption: [kD-tree: Traversal Steps per Bounced Ray],
+) <fig:kD-tree_TSpBR>
+#figure(
+  image("images/kD-tree_ITpPR.png", width: 80%),
+  caption: [kD-tree: Intersection Tests per Primary Ray],
+) <fig:kD-tree_ITpPR>
+#figure(
+  image("images/kD-tree_ITpBR.png", width: 80%),
+  caption: [kD-tree: Intersection Tests per Bounced Ray],
+) <fig:kD-tree_ITpBR>
+
+#figure(
+  image("images/octree_TSpPR.png", width: 80%),
+  caption: [Octree: Traversal Steps per Primary Ray],
+) <fig:octree_TSpPR>
+#figure(
+  image("images/octree_TSpBR.png", width: 80%),
+  caption: [Octree: Traversal Steps per Bounced Ray],
+) <fig:octree_TSpBR>
+#figure(
+  image("images/octree_ITpPR.png", width: 80%),
+  caption: [Octree: Intersection Tests per Primary Ray],
+) <fig:octree_ITpPR>
+#figure(
+  image("images/octree_ITpBR.png", width: 80%),
+  caption: [Octree: Intersection Tests per Bounced Ray],
+) <fig:octree_ITpBR>
