@@ -157,9 +157,9 @@ The octree implementation could also have gained most of its speedup from the bo
 
 
 = Conclusion <sec:conclusion>
-Out of our 3 implementations, BVH is definitely the most practical, with octree showing potential as a solution for situations where construction of a BVH would be too expensive. kD-tree fails to compete in any category due to the naive reference implementation used.
+Out of our 3 implementations, BVH is definitely the most practical for standard live raytracers in a continuous scene, because it has the fastest render times. However, octree shows potential as a solution for situations that benefit from the significantly shorter acceleration structure construction times compared to BVH, for example the creation of single render images. kD-tree fails to compete in any category due to the naive reference implementation used.
 
-One such scenario where octrees might be better is when one is dealing with many small primitives that all change on every frame, e.g. a particle simulation. Whether or not this weighs against the increased traversal cost is an open question, however.
+Another scenario where octrees might be better is when one is dealing with many small primitives that all change on every frame, e.g. a particle simulation. Whether or not this weighs against the increased traversal cost is an open question, however.
 
 = Work division <sec:work_division>
 - Pepijn: refactored code from original raytracer, implemented kD-tree, worked on the report.
