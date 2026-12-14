@@ -15,8 +15,13 @@
 
 = AI disclosure <sec:ai>
 We have used large language models (LLMs) to aid in code implementation, as follows:
+<<<<<<< HEAD
 - Loading GLTF scenes
 - Emissive materials and per-triangle material assignment, to support these GLTF scenes
+=======
+- Loading glTF scenes
+- Emissive materials and per-triangle material assignment, to support these glTF scenes
+>>>>>>> a7fd761 (report progress)
 - Fixed several rendering inaccuracies (double srgb tonemapping, backfaces rendered incorrectly)
 - Refactoring the code to encapsulate the BVH logic for easier implementation of the other acceleration structures
 - Script for quickly generating repeatable experiment data
@@ -24,41 +29,41 @@ We have used large language models (LLMs) to aid in code implementation, as foll
 - Finding and fixing bug in octree implementation
 - Other minor QoL changes
 
-We also used it to create a Typst template for this report. The report, kD-tree/octree construction and traversal, and metric collection in the shader, were all done by hand, using AI only as an advisory tool and to aid in research.
+We also used it to create a Typst template for this report. This report, kD-tree/octree construction and traversal, and metric collection in the shader, were all done by hand, using AI only as an advisory tool and to aid in research.
 
 = Introduction <sec:intro>
 
+= Methods
 
-= Method
+We decided to use `rust-raytracer` by Thibaut Chauffier as a baseline implementation. This already had a working Bounded Volume Hierarchy (BVH) implementation that we could test against. The BVH is built top-down using the binned surface area heuristic (SAH) with 12 bins, where each triangle is assigned to a bin based on its centroid.
 
-== BVH
-BVH was already implemented.
+However, the BVH was constructed per mesh, and since the renderer only ever loaded a single mesh, it was never designed to handle a scene made up of multiple objects. We changed this so that a single global BVH is built over all triangles in the scene, which makes it directly comparable to the other acceleration structures.
 
-== kD-trees
-_kD-trees here_
+To benchmark the acceleration structures on realistic workloads, we looked at scenes from the `gltf-research-scenes` collection @gltfresearchscenes. glTF is a standardized and portable format, making it easy to find scenes from various sources and load them in. So we extended the raytracer to correctly load at least one of these scenes (since glTF has numerous extensions). This included support for textures, per-triangle materials, emissive materials, clearcoat, and partially transmissive materials.
+
+This exposed two rendering errors: First, when a ray hit the back side of a triangle, the shading normal provided by the model pointed away from the incoming ray, causing the hemisphere to be sampled on the wrong side; the scene we picked contained several situations where this produced visible artifacts. Second, the shader always converted its output from linear to sRGB color space, even when the render surface already performed this conversion, resulting in a double gamma correction.
+
+We fixed both bugs, added several command-line options to the headless renderer so that we could easily script reproducable experiments, and we encapsulated the BVH code behind a common interface, allowing us to add new acceleration structures and switch between them more easily.
+
+== kD-tree
+Our kD-tree follows the approach described in chapter 4.4 @pharr2018pbrt. It utilizes a compact representation where each node only takes up 16 bytes, and nodes with multiple primitives index into a table of indices that then index to the primitives buffer. This way of storing the kD-tree without pointers is particularly beneficial on the GPU, where dynamically sized nodes and pointers are problematic and uploading data is often a bottleneck.
+
+The construction algorithm uses an SAH algorithm for deciding the split planes. Unlike the binned SAH approach used by BVH construction, we consider both edges of every primitive's bounding box along each axis as split candidates, and selects the split with the lowest SAH cost. Because the candidate edges are recomputed and re-sorted at every node, this construction is $O(n^2)$, considerably slower than the $O(n log n)$ BVH algorithm. There exists a faster algorithm by #cite(<wald2006kdtree>, form: "prose") that is $O(n log n)$ that we did not end up implementing. The `ray_kdtree` crate implements this faster algorithm, but it does not expose the resulting tree structure, which makes it unusable for uploading to the GPU.
+
+kD-trees also immediately present a downside in how well they can be represented in memory. Primitives may belong to multiple leaf nodes, unlike in a BVH. This means there is no ordering of primitives where each leaf node's children are contiguous in memory, unless we accept duplicating primitives or use a seperate indexing table like we do here.
 
 == Octrees
-We implemented an octree data structure. In an octree is are the bounding boxes recursively subdivided into 8 segments (like a 2x2x2 Rubiks cube). Each leaf node is supposed to have very few primitives. We chose a maximum of four primitives per leaf. By subdividing the bounding box in this way, the renderer does not look at primitives that are not in nodes visited by the ray, massively reducing intersection tests.
+We also implemented an octree acceleration structure. In an octree, the bounding boxes are recursively subdivided into 8 segments (like a 2x2x2 Rubiks cube). Each leaf node is supposed to have very few primitives - we chose a maximum of four primitives per leaf. By subdividing the bounding box in this way, the renderer does not look at primitives that are not in nodes visited by the ray, reducing the number of intersection tests.
 
 Our implementation differs slightly from a traditional octree. Instead of using bounding boxes for child nodes that are exactly half the size of the parent node in each dimension, we use a union on the primitives in the child node, and propagate that to the parent node, which does a union on each of its children nodes' bounding boxes. This ensures node bounding boxes are tighter, eliminating empty space and preventing intersection tests.
 
-== Materials
-#lorem(60)
+== Metrics
+To compare the acceleration structures independently of hardware and implementation details, we measure the number of traversal steps and intersection tests per ray. During rendering, each pixel records its own ray count, total number of intersection tests, and total number of traversal steps. The final metrics are then accumulated from this per-pixel data on the CPU. As a bonus, the per-pixel data also allows us to generate heatmaps for each metric, which show where in the scene each structure performs well or poorly.
 
-```rust
-fn reflect(v: Vec3, n: Vec3) -> Vec3 {
-    v - 2.0 * v.dot(n) * n
-}
-```
+We did not end up comparing the execution time of different renders, which makes it difficult to quantify gains that do not show up in these counts, such as those from cache-optimized data representation.
 
 = Results
-#figure(
-  rect(width: 100%, height: 9em, fill: luma(230)),
-  caption: [Placeholder render. Put images in `report/figures/` and use `image("figures/...")`.],
-) <fig:render>
-
-@fig:render shows a render; @tab:timings lists build and render times.
-
+// Todo: add actual metrics
 #figure(
   table(
     columns: 3,

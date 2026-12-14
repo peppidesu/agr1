@@ -119,7 +119,7 @@
   // Bibliography
   show bibliography: set text(size: 7pt)
   show bibliography: set par(spacing: 0.5em, first-line-indent: 0pt)
-  set bibliography(style: "association-for-computing-machinery", title: [References])
+  set bibliography(style: "chicago-author-date", title: [References])
 
   // Title block, full width across both columns.
   place(top + center, scope: "parent", float: true, clearance: 2.2em, {
