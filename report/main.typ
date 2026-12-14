@@ -62,7 +62,7 @@ We did not end up comparing the execution time of different renders, which makes
 = Results <sec:results>
 // Todo: add actual metrics
 == Acceleration structure build times <sec:acceleration_structure_build_times>
-This table shows the average build time of each acceleration structure before its sent to the shader. We took 100 samples for each combination. For the random_Xk scenes, it generates Xk random triangles per sample.
+This table shows the average build time of each acceleration structure before its sent to the shader. For the random_Xk scenes, it generates Xk random triangles per sample. For each acceleration structure, we took 100 samples for random_8k, random_16k and bunny; for the others we took 10 samples.
 
 #figure(
   table(
