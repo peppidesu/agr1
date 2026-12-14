@@ -110,10 +110,16 @@ _This build data was collected on a device with an AMD Ryzen 5800H CPU and an AM
 == Build times <sec:build_times>
 If we look at the acceleration build times in #ref(<tab:acceleration_structure_build_times>), we see that octree is the clear winner, followed by BVH and kD-tree.
 
+= Work division <sec:work_division>
+- Pepijn: refactored code from original raytracer, implemented kD-tree, worked on the report.
+- Kevin: implemented octree, worked on the report.
+
 #bibliography("refs.bib")
 
 #show: appendix
 == Appendix A: Images <app:a>
+
+We added some images here that show the heatmaps of the amount of traversal steps and intersection tests for every acceleration structure.
 
 #figure(
   image("images/BVH_TSpPR.png", width: 80%),
