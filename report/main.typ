@@ -47,10 +47,12 @@ The construction algorithm uses an SAH algorithm for deciding the split planes. 
 
 kD-trees also immediately present a downside in how well they can be represented in memory. Primitives may belong to multiple leaf nodes, unlike in a BVH. This means there is no ordering of primitives where each leaf node's children are contiguous in memory, unless we accept duplicating primitives or use a seperate indexing table like we do here.
 
-== Octrees
+== Octree
 We also implemented an octree acceleration structure. In an octree, the bounding boxes are recursively subdivided into 8 segments (like a 2x2x2 Rubiks cube). Each leaf node is supposed to have very few primitives - we chose a maximum of four primitives per leaf. By subdividing the bounding box in this way, the renderer does not look at primitives that are not in nodes visited by the ray, reducing the number of intersection tests.
 
 Our implementation differs slightly from a traditional octree. Instead of using bounding boxes for child nodes that are exactly half the size of the parent node in each dimension, we use a union on the primitives in the child node, and propagate that to the parent node, which does a union on each of its children nodes' bounding boxes. This ensures node bounding boxes are tighter, eliminating empty space and preventing intersection tests.
+
+We were also not able to use a standard octree data structure that uses recusion. This is because WGSL doesn't support this. Therefore, we implemented our octree as a linear octree. In this type of data structure, the nodes are flattened into an array, which is sent to the GPU. On the GPU, it traverses nodes using a stack of indices into that array. Always starting at the root node (first item in array), it then goes through each child, adding it to the stack if the ray intersects that node. If it finds a leaf node (node containing >0 primitives), it performs an intersection test on that primitive.
 
 == Metrics
 To compare the acceleration structures independently of hardware and implementation details, we measure the number of traversal steps and intersection tests per ray. During rendering, each pixel records its own ray count, total number of intersection tests, and total number of traversal steps. The final metrics are then accumulated from this per-pixel data on the CPU. As a bonus, the per-pixel data also allows us to generate heatmaps for each metric, which show where in the scene each structure performs well or poorly.
@@ -60,7 +62,7 @@ We did not end up comparing the execution time of different renders, which makes
 = Results
 // Todo: add actual metrics
 == Acceleration structure build times
-This table shows the average build time of each acceleration structure before its sent to the shader. We took 100 samples for each combination.
+This table shows the average build time of each acceleration structure before its sent to the shader. We took 100 samples for each combination. For the random_Xk scenes, it generates Xk random triangles per sample.
 
 #figure(
   table(
@@ -80,7 +82,7 @@ This table shows the average build time of each acceleration structure before it
     table.hline(),
   ),
   caption: [Acceleration structure builder build times (in ms)],
-) <tab:timings>
+) <tab:acceleration_structure_build_times>
 
 ==
 
@@ -102,5 +104,7 @@ This table shows the average build time of each acceleration structure before it
 
 = Conclusion
 
+== Build times
+If we look at the acceleration build times in #ref(<tab:acceleration_structure_build_times>), we see that octree is the clear winner, followed by BVH and kD-tree.
 
 #bibliography("refs.bib")
