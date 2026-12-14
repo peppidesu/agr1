@@ -59,6 +59,31 @@ We did not end up comparing the execution time of different renders, which makes
 
 = Results
 // Todo: add actual metrics
+== Acceleration structure build times
+This table shows the average build time of each acceleration structure before its sent to the shader. We took 100 samples for each combination.
+
+#figure(
+  table(
+    columns: 4,
+    align: (left, right, right, right),
+    table.hline(),
+    table.header[*Scene*][*Octree*][*BVH*][*kD-tree*],
+    table.hline(stroke: 0.5pt),
+    [random_8k],       [0.8325], [3.8989], [14.243],
+    [random_16k],      [2.3445], [9.5097], [33.093],
+    [random_32k],      [7.2913], [20.568], [68.256],
+    [random_64k],      [16.317], [42.983], [146.08],
+    [random_128k],     [30.411], [99.321], [300.01],
+    [bunny],           [0.6511], [2.1837], [20.299],
+    [cornell_caustic], [24.422], [77.074], [618.75],
+    [bathroom],        [161.20], [458.80], [4078.8],
+    table.hline(),
+  ),
+  caption: [Acceleration structure builder build times (in ms)],
+) <tab:timings>
+
+==
+
 #figure(
   table(
     columns: 3,
