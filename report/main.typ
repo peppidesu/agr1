@@ -18,7 +18,7 @@
     ) <fig:hero>
   ],
   abstract: [
-    Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used #link("https://github.com/tchauffi/rust-raytracer", `rust-raytracer`) by #cite(<original_raytracer>, form:"author") as our starting point for implementation. We used construction time, traversal steps and intersection checks. We found that our implementations of kD-trees and octrees result in lower frames per second than BVH, but kD-trees has a big difference in construction speed, at least partly because of an unoptimal algorithm.
+    Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used `rust-raytracer` @original_raytracer as our starting point for implementation. We used construction time, traversal steps and intersection checks. We found that our implementations of kD-trees and octrees result worse performance than BVH, and kD-trees are slower to construct, while octree construction is much faster. The bad performance of the kD-tree implementation can be attributed to naive implementation, so this is still worth looking into in the future.
   ],
 )
 
@@ -71,7 +71,7 @@ We did not end up comparing the execution time of different renders, which makes
 = Results and discussion <sec:results>
 // Todo: add actual metrics
 == Acceleration structure build times <sec:acceleration_structure_build_times>
-This table shows the average build time of each acceleration structure before its sent to the shader. For the random_Xk scenes, it generates $X times 1000$ random triangles per sample. For each acceleration structure, we took 100 samples for random_8k, random_16k and bunny; for the others we took 10 samples.
+@tab:acceleration_structure_build_times shows the average build time of each acceleration structure before its sent to the shader. For the random_Xk scenes, it generates $X times 1000$ random triangles per sample. For each acceleration structure, we took 100 samples for random_8k, random_16k and bunny; for the others we took 10 samples.
 \
 \
 _This build data was collected on a device with an AMD Ryzen 5800H CPU and an AMD RX 6500M dGPU running Windows 11 26H2._
@@ -159,69 +159,18 @@ The octree implementation could also have gained most of its speedup from the bo
 = Conclusion <sec:conclusion>
 Out of our 3 implementations, BVH is definitely the most practical, with octree showing potential as a solution for situations where construction of a BVH would be too expensive. kD-tree fails to compete in any category due to the naive reference implementation used.
 
+One such scenario where octrees might be better is when one is dealing with many small primitives that all change on every frame, e.g. a particle simulation. Whether or not this weighs against the increased traversal cost is an open question, however.
+
 = Work division <sec:work_division>
 - Pepijn: refactored code from original raytracer, implemented kD-tree, worked on the report.
 - Kevin: implemented octree, worked on the report.
 
+
 #bibliography("refs.bib")
 
 #show: appendix
-== Appendix A: Images <app:a>
+= Appendix A: Heatmaps <app:b>
 
-We added some images here that show the heatmaps of the amount of traversal steps and intersection tests for every acceleration structure.
-
-#figure(
-  image("images/BVH_TSpPR.png", width: 80%),
-  caption: [BVH: Traversal Steps per Primary Ray],
-) <fig:BVH_TSpPR>
-#figure(
-  image("images/BVH_TSpBR.png", width: 80%),
-  caption: [BVH: Traversal Steps per Bounced Ray],
-) <fig:BVH_TSpBR>
-#figure(
-  image("images/BVH_ITpPR.png", width: 80%),
-  caption: [BVH: Intersection Tests per Primary Ray],
-) <fig:BVH_ITpPR>
-#figure(
-  image("images/BVH_ITpBR.png", width: 80%),
-  caption: [BVH: Intersection Tests per Bounced Ray],
-) <fig:BVH_ITpBR>
-
-#figure(
-  image("images/kD-tree_TSpPR.png", width: 80%),
-  caption: [kD-tree: Traversal Steps per Primary Ray],
-) <fig:kD-tree_TSpPR>
-#figure(
-  image("images/kD-tree_TSpBR.png", width: 80%),
-  caption: [kD-tree: Traversal Steps per Bounced Ray],
-) <fig:kD-tree_TSpBR>
-#figure(
-  image("images/kD-tree_ITpPR.png", width: 80%),
-  caption: [kD-tree: Intersection Tests per Primary Ray],
-) <fig:kD-tree_ITpPR>
-#figure(
-  image("images/kD-tree_ITpBR.png", width: 80%),
-  caption: [kD-tree: Intersection Tests per Bounced Ray],
-) <fig:kD-tree_ITpBR>
-
-#figure(
-  image("images/octree_TSpPR.png", width: 80%),
-  caption: [Octree: Traversal Steps per Primary Ray],
-) <fig:octree_TSpPR>
-#figure(
-  image("images/octree_TSpBR.png", width: 80%),
-  caption: [Octree: Traversal Steps per Bounced Ray],
-) <fig:octree_TSpBR>
-#figure(
-  image("images/octree_ITpPR.png", width: 80%),
-  caption: [Octree: Intersection Tests per Primary Ray],
-) <fig:octree_ITpPR>
-#figure(
-  image("images/octree_ITpBR.png", width: 80%),
-  caption: [Octree: Intersection Tests per Bounced Ray],
-) <fig:octree_ITpBR>
-
-== Appendix B: Heatmaps <app:b>
 Below are the heatmaps of one of the renders.
 
 // Top of each heatmap colour scale (the bottom is 0), from the `scales.csv` that
