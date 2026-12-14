@@ -9,7 +9,7 @@
   ),
   conference: [Advanced Graphics, 2026],
   abstract: [
-    Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used `tchauffi/rust-raytracer` as our starting point for implementation. We used construction time, traversal steps and intersection checks. We found that our implementations of kD-trees and octrees result in lower frames per second than BVH, but kD-trees has a big difference in construction speed, at least partly because of an unoptimal algorithm.
+    Raytracing is widely used in computer graphics and loved for its realistic results, but it has always been plagued by how demanding it is. Acceleration structures are a common type of optimization that reduces the number of intersection checks by building an object or space hierarchy. In this report, we summarize our process and findings of comparing three such acceleration structures: Bounded Volume Hierarchy (BVH), kD-trees, and octrees. We used #link("https://github.com/tchauffi/rust-raytracer", `rust-raytracer`) by #cite(<original_raytracer>, form:"author") as our starting point for implementation. We used construction time, traversal steps and intersection checks. We found that our implementations of kD-trees and octrees result in lower frames per second than BVH, but kD-trees has a big difference in construction speed, at least partly because of an unoptimal algorithm.
   ],
 )
 
@@ -28,7 +28,7 @@ We also used it to create a Typst template for this report. This report, kD-tree
 
 = Introduction <sec:intro>
 
-= Methods
+= Methods <sec:methods>
 
 We decided to use `rust-raytracer` by Thibaut Chauffier as a baseline implementation. This already had a working Bounded Volume Hierarchy (BVH) implementation that we could test against. The BVH is built top-down using the binned surface area heuristic (SAH) with 12 bins, where each triangle is assigned to a bin based on its centroid.
 
@@ -40,28 +40,28 @@ This exposed two rendering errors: First, when a ray hit the back side of a tria
 
 We fixed both bugs, added several command-line options to the headless renderer so that we could easily script reproducable experiments, and we encapsulated the BVH code behind a common interface, allowing us to add new acceleration structures and switch between them more easily.
 
-== kD-tree
+== kD-tree <sec:kd-tree>
 Our kD-tree follows the approach described in chapter 4.4 @pharr2018pbrt. It utilizes a compact representation where each node only takes up 16 bytes, and nodes with multiple primitives index into a table of indices that then index to the primitives buffer. This way of storing the kD-tree without pointers is particularly beneficial on the GPU, where dynamically sized nodes and pointers are problematic and uploading data is often a bottleneck.
 
 The construction algorithm uses an SAH algorithm for deciding the split planes. Unlike the binned SAH approach used by BVH construction, we consider both edges of every primitive's bounding box along each axis as split candidates, and selects the split with the lowest SAH cost. Because the candidate edges are recomputed and re-sorted at every node, this construction is $O(n^2)$, considerably slower than the $O(n log n)$ BVH algorithm. There exists a faster algorithm by #cite(<wald2006kdtree>, form: "prose") that is $O(n log n)$ that we did not end up implementing. The `ray_kdtree` crate implements this faster algorithm, but it does not expose the resulting tree structure, which makes it unusable for uploading to the GPU.
 
 kD-trees also immediately present a downside in how well they can be represented in memory. Primitives may belong to multiple leaf nodes, unlike in a BVH. This means there is no ordering of primitives where each leaf node's children are contiguous in memory, unless we accept duplicating primitives or use a seperate indexing table like we do here.
 
-== Octree
+== Octree <sec:octree>
 We also implemented an octree acceleration structure. In an octree, the bounding boxes are recursively subdivided into 8 segments (like a 2x2x2 Rubiks cube). Each leaf node is supposed to have very few primitives - we chose a maximum of four primitives per leaf. By subdividing the bounding box in this way, the renderer does not look at primitives that are not in nodes visited by the ray, reducing the number of intersection tests.
 
 Our implementation differs slightly from a traditional octree. Instead of using bounding boxes for child nodes that are exactly half the size of the parent node in each dimension, we use a union on the primitives in the child node, and propagate that to the parent node, which does a union on each of its children nodes' bounding boxes. This ensures node bounding boxes are tighter, eliminating empty space and preventing intersection tests.
 
 We were also not able to use a standard octree data structure that uses recusion. This is because WGSL doesn't support this. Therefore, we implemented our octree as a linear octree. In this type of data structure, the nodes are flattened into an array, which is sent to the GPU. On the GPU, it traverses nodes using a stack of indices into that array. Always starting at the root node (first item in array), it then goes through each child, adding it to the stack if the ray intersects that node. If it finds a leaf node (node containing >0 primitives), it performs an intersection test on that primitive.
 
-== Metrics
+== Metrics <sec:metrics>
 To compare the acceleration structures independently of hardware and implementation details, we measure the number of traversal steps and intersection tests per ray. During rendering, each pixel records its own ray count, total number of intersection tests, and total number of traversal steps. The final metrics are then accumulated from this per-pixel data on the CPU. As a bonus, the per-pixel data also allows us to generate heatmaps for each metric, which show where in the scene each structure performs well or poorly.
 
 We did not end up comparing the execution time of different renders, which makes it difficult to quantify gains that do not show up in these counts, such as those from cache-optimized data representation.
 
-= Results
+= Results <sec:results>
 // Todo: add actual metrics
-== Acceleration structure build times
+== Acceleration structure build times <sec:acceleration_structure_build_times>
 This table shows the average build time of each acceleration structure before its sent to the shader. We took 100 samples for each combination. For the random_Xk scenes, it generates Xk random triangles per sample.
 
 #figure(
@@ -102,9 +102,9 @@ This table shows the average build time of each acceleration structure before it
 
 
 
-= Conclusion
+= Conclusion <sec:conclusion>
 
-== Build times
+== Build times <sec:build_times>
 If we look at the acceleration build times in #ref(<tab:acceleration_structure_build_times>), we see that octree is the clear winner, followed by BVH and kD-tree.
 
 #bibliography("refs.bib")
